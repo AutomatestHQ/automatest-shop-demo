@@ -1,0 +1,195 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Automatest Demo Shop — Pure Selenium Testbed</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%230F172A'/%3E%3Cpath d='M18 44L32 16l14 28h-7.5L32 30.5 25.5 44H18z' fill='%230EA5E9'/%3E%3Ccircle cx='32' cy='45' r='4' fill='%2314B8A6'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <!-- LOGIN VIEW (shown when automatest_user is absent) -->
+  <main id="login-view" data-testid="login-view" class="login-wrapper">
+    <div class="login-card">
+      <div class="brand-header">
+        <div class="brand-mark" aria-hidden="true">A</div>
+        <div>
+          <span class="brand-pill">PURE SELENIUM WEBDRIVER TESTBED</span>
+          <h1>Automatest Demo Shop</h1>
+          <p class="brand-subtitle">100% browser <code>localStorage</code> state · deterministic UI selectors</p>
+        </div>
+      </div>
+
+      <div id="login-error" data-testid="login-error" role="alert" class="login-error hidden">Invalid email or password. Please try again.</div>
+
+      <form id="login-form" class="login-form" novalidate>
+        <div class="form-field">
+          <label for="username">Email Address</label>
+          <input id="username" name="username" data-testid="login-username" type="email" placeholder="student@automatest.org" autocomplete="username">
+        </div>
+        <div class="form-field">
+          <label for="password">Password</label>
+          <input id="password" name="password" data-testid="login-password" type="password" placeholder="••••••••••••" autocomplete="current-password">
+        </div>
+        <button id="login-btn" data-testid="login-submit" type="submit" class="primary-btn full-width">Sign In</button>
+      </form>
+
+      <div class="credentials-hint" aria-label="Test Credentials">
+        <p class="hint-title">Accepted Test Accounts</p>
+        <div class="hint-grid">
+          <div class="hint-account">
+            <span class="hint-role">Automatest Student</span>
+            <code>student@automatest.org</code>
+            <code>Selenium2026!</code>
+          </div>
+          <div class="hint-account">
+            <span class="hint-role">QA Engineer</span>
+            <code>engineer@automatest.org</code>
+            <code>PureWebDriver25!</code>
+          </div>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <!-- AUTHENTICATED APP SHELL (shown when automatest_user exists) -->
+  <div id="app-shell" data-testid="app-shell" class="app-shell hidden">
+    <header class="top-navbar">
+      <div class="nav-inner">
+        <div class="nav-brand">
+          <span class="brand-mark small" aria-hidden="true">A</span>
+          <div class="nav-brand-copy">
+            <span class="nav-brand-title">Automatest Hardware Store</span>
+            <span class="nav-brand-tag">Selenium WebDriver Practice Lab</span>
+          </div>
+        </div>
+
+        <nav class="nav-actions" aria-label="Main Navigation">
+          <span class="user-chip">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="nav-user" data-testid="nav-user">Automatest Student</span>
+          </span>
+          <button id="nav-products" data-testid="nav-products" type="button" class="nav-btn active">Products</button>
+          <button id="nav-cart" data-testid="nav-cart" type="button" class="nav-btn">Cart (<span id="cart-badge" data-testid="cart-count">0</span>)</button>
+          <button id="nav-orders" data-testid="nav-orders" type="button" class="nav-btn">Orders</button>
+          <button id="logout-btn" data-testid="logout-btn" type="button" class="nav-btn logout-btn">Logout</button>
+        </nav>
+      </div>
+    </header>
+
+    <main class="shell-main">
+      <!-- 1. PRODUCT CATALOG VIEW -->
+      <section id="products-section" data-testid="products-section" class="view-section">
+        <div class="catalog-toolbar">
+          <div class="catalog-heading">
+            <h2>Engineering &amp; Creator Gear</h2>
+            <p>Deterministic 12-item catalog for locator, filter, scroll, and cart assertions.</p>
+          </div>
+          <div class="catalog-controls">
+            <input id="search-input" data-testid="search-input" type="text" placeholder="Search gear..." aria-label="Search gear">
+            <select id="category-filter" data-testid="category-filter" aria-label="Filter by category">
+              <option value="all">All Categories</option>
+              <option value="peripherals">Peripherals</option>
+              <option value="displays">Displays</option>
+              <option value="ergonomics">Ergonomics</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="product-grid" data-testid="product-grid" class="product-grid"></div>
+      </section>
+
+      <!-- 2. CART & PREFILLED SHIPPING CHECKOUT VIEW -->
+      <section id="cart-section" data-testid="cart-section" class="view-section hidden">
+        <div class="section-header">
+          <h2>Shopping Cart &amp; Express Checkout</h2>
+          <p>Review quantities and confirm prefilled shipping details.</p>
+        </div>
+
+        <p id="empty-cart-msg" data-testid="empty-cart-msg" class="empty-state">Your cart is empty.</p>
+
+        <div class="cart-layout">
+          <div class="cart-items-panel">
+            <div id="cart-items" data-testid="cart-items" class="cart-items-list"></div>
+            <div class="cart-summary-bar">
+              <span class="cart-total-label">Cart Total</span>
+              <div id="cart-total" data-testid="cart-total" class="cart-total-value">$0.00</div>
+            </div>
+          </div>
+
+          <div id="shipping-panel" class="shipping-panel hidden">
+            <h3>Shipping Destination</h3>
+            <div class="form-field">
+              <label for="full-name">Recipient Full Name</label>
+              <input id="full-name" name="fullName" data-testid="shipping-name" type="text" value="Automatest Student">
+            </div>
+            <div class="form-field">
+              <label for="street-address">Street Address</label>
+              <input id="street-address" name="streetAddress" data-testid="shipping-address" type="text" value="Sheikh Zayed Tech Park, Building 4">
+            </div>
+            <div class="form-row">
+              <div class="form-field">
+                <label for="city">City</label>
+                <input id="city" name="city" data-testid="shipping-city" type="text" value="Giza">
+              </div>
+              <div class="form-field">
+                <label for="country">Country</label>
+                <select id="country" name="country" data-testid="shipping-country">
+                  <option value="Egypt" selected>Egypt</option>
+                  <option value="United Arab Emirates">United Arab Emirates</option>
+                  <option value="Saudi Arabia">Saudi Arabia</option>
+                  <option value="United States">United States</option>
+                  <option value="Germany">Germany</option>
+                </select>
+              </div>
+            </div>
+            <button id="place-order-btn" data-testid="place-order-btn" type="button" class="primary-btn full-width">Confirm Order</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- 3. ORDER CONFIRMATION VIEW -->
+      <section id="order-confirmation" data-testid="order-confirmation" class="view-section hidden">
+        <div class="confirmation-card">
+          <div class="confirmation-icon" aria-hidden="true">&#10003;</div>
+          <h2 data-testid="confirmation-heading">Order Confirmed!</h2>
+          <p class="confirmation-sub">Your order has been persisted directly to browser <code>localStorage</code>.</p>
+
+          <div class="confirmation-details">
+            <div class="detail-item">
+              <span class="detail-label">Order ID</span>
+              <span id="order-id" data-testid="order-id" class="detail-value mono">ORD-00000000</span>
+            </div>
+            <div class="detail-item">
+              <span class="detail-label">Status</span>
+              <span id="order-status" data-testid="order-status" class="status-badge">Confirmed</span>
+            </div>
+            <div class="detail-item">
+              <span class="detail-label">Total Paid</span>
+              <span id="order-total" data-testid="order-total" class="detail-value">$0.00</span>
+            </div>
+          </div>
+
+          <button id="view-orders-btn" data-testid="view-orders-btn" type="button" class="primary-btn">View Orders History</button>
+        </div>
+      </section>
+
+      <!-- 4. ORDERS HISTORY VIEW -->
+      <section id="orders-section" data-testid="orders-section" class="view-section hidden">
+        <div class="section-header orders-header">
+          <div>
+            <h2>Orders History</h2>
+            <p>Persisted in <code>window.localStorage["automatest_orders"]</code> across reloads and logouts.</p>
+          </div>
+          <button id="clear-orders-btn" data-testid="clear-orders-btn" type="button" class="danger-outline-btn">Clear Orders</button>
+        </div>
+
+        <p id="no-orders-msg" data-testid="no-orders-msg" class="empty-state">No orders placed yet.</p>
+        <div id="orders-list" data-testid="orders-list" class="orders-list"></div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

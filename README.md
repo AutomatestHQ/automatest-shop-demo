@@ -1,0 +1,89 @@
+# Automatest Demo Shop (`automatest-shop-demo`)
+
+A zero-dependency, instant-starting **Java 25** demo e-commerce web application built specifically for **pure Selenium WebDriver** practice and CI grid automation.
+
+- **100% Browser `window.localStorage` State:** Authentication (`automatest_user`), shopping cart (`automatest_cart`), and order history (`automatest_orders`) run entirely in client-side JavaScript—with **zero backend REST cart/order APIs**—so every test exercises real browser UI interactions and `JavascriptExecutor` / storage techniques.
+- **Deterministic Selectors & Scroll Fold:** Every interactive element exposes stable `id` and `data-testid` attributes across a 12-item hardware catalog engineered so bottom rows sit below the `1920x1080` fold.
+- **Zero External Runtime Dependencies:** Powered solely by the JDK standard `com.sun.net.httpserver.HttpServer` (`jdk.httpserver`), producing a tiny, permanently stable executable JAR.
+
+---
+
+## Quick Start
+
+### Option 1 — Run the Release JAR Directly (Recommended for Students)
+
+Requires **Java 25+**:
+
+```bash
+curl -fL -o automatest-shop-demo.jar \
+  https://github.com/MohabMohie/automatest-shop-demo/releases/download/v1.0.0/automatest-shop-demo.jar
+
+java -jar automatest-shop-demo.jar
+```
+
+Open **http://localhost:8080** (health probe: **http://localhost:8080/health**).
+
+#### Customizing the Port
+
+The server binds `0.0.0.0:<port>` using the following resolution priority:
+
+1. `-Dport=<N>` (`java -Dport=9090 -jar automatest-shop-demo.jar` or `java -jar automatest-shop-demo.jar -Dport=9090`)
+2. `PORT` environment variable (`PORT=9090 java -jar automatest-shop-demo.jar`)
+3. `--port <N>` CLI flag (`java -jar automatest-shop-demo.jar --port 9090`)
+4. Default: `8080`
+
+### Option 2 — Run with Docker (Local or Selenium Grid Compose)
+
+```bash
+docker build -t automatest-shop-demo .
+docker run --rm -p 8080:8080 automatest-shop-demo
+```
+
+Inside a Docker Compose network (for example alongside Selenium Grid), name the service `demo-app` and point tests to `http://demo-app:8080`.
+
+### Option 3 — Build from Source
+
+Requires **JDK 25** and **Apache Maven 3.9+**:
+
+```bash
+mvn clean verify package
+java -jar target/automatest-shop-demo.jar
+```
+
+---
+
+## Test Credentials
+
+| Role | Email | Password | Display Badge (`#nav-user`) |
+| --- | --- | --- | --- |
+| Student | `student@automatest.org` | `Selenium2026!` | `Automatest Student` |
+| QA Engineer | `engineer@automatest.org` | `PureWebDriver25!` | `QA Engineer` |
+
+Any other email/password combination keeps `#login-view` visible and displays:
+`Invalid email or password. Please try again.` inside `#login-error` (`data-testid="login-error"`).
+
+---
+
+## `localStorage` Keys & UI Contract
+
+| Key | Purpose | Lifecycle |
+| --- | --- | --- |
+| `automatest_user` | Active session `{"email","name"}` | Removed on `#logout-btn` click |
+| `automatest_cart` | Cart line items `[{"slug","title","price","qty"}]` | Cleared when `#place-order-btn` confirms an order |
+| `automatest_orders` | Confirmed orders `[{"orderId","status","total",...}]` | Persists across reloads and logouts until `#clear-orders-btn` is clicked |
+
+### Health Check
+
+```http
+GET /health
+```
+
+```json
+{"status":"UP","app":"automatest-shop-demo","version":"1.0.0"}
+```
+
+---
+
+## License
+
+Released under the [MIT License](LICENSE).
