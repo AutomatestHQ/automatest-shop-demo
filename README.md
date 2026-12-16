@@ -16,7 +16,7 @@ Requires **Java 25+**:
 
 ```bash
 curl -fL -o automatest-shop-demo.jar \
-  https://github.com/MohabMohie/automatest-shop-demo/releases/download/v1.0.0/automatest-shop-demo.jar
+  https://github.com/AutomatestHQ/automatest-shop-demo/releases/download/v1.0.0/automatest-shop-demo.jar
 
 java -jar automatest-shop-demo.jar
 ```
