@@ -76,10 +76,42 @@ Any other email/password combination keeps `#login-view` visible and displays:
 
 ```http
 GET /health
+GET /healthz
 ```
 
 ```json
 {"status":"UP","app":"automatest-shop-demo","version":"1.0.0"}
+```
+
+---
+
+## Opt-In Benchmark Profiles (`v1.1.0+`)
+
+Benchmark profiles are **strictly OFF by default** so zero-flag student startup remains byte-for-byte identical to `v1.0.0` (including `/static/index.html`, `/static/app.js`, and `/static/styles.css`).
+
+| CLI Flag | Env Var | JVM Property | Allowed Values | Default |
+| --- | --- | --- | --- | --- |
+| `--benchmark-mutation-profile` | `BENCHMARK_MUTATION_PROFILE` | `benchmark.mutation.profile` | `none`, `D1`, `D2`, `D3`, `D4`, `D5` | `none` |
+| `--benchmark-negative-oracle` | `BENCHMARK_NEGATIVE_ORACLE` | `benchmark.negative.oracle` | `none`, `D6` | `none` |
+| `--benchmark-seed` | `BENCHMARK_SEED` | `benchmark.seed` | Unsigned 64-bit integer (`0..18446744073709551615`) | `42` when active |
+| `--benchmark-print-manifest` | — | — | Flag (prints JSON manifest + SHA-256 digests and exits `0`) | Off |
+
+Precedence: CLI args > JVM system properties > environment variables. Invalid profiles, invalid seeds, missing values, unknown `--benchmark-*` options, or `--benchmark-seed` without an active profile **fail closed with exit code `2`**.
+
+| Profile | Name | Effect |
+| --- | --- | --- |
+| `D1` | `d1-id-rename` | Post-boot `id`/`name` rename with seed-derived suffix (`label[for]` updated) |
+| `D2` | `d2-testid-drift` | Post-boot `data-testid` rename with seed-derived suffix |
+| `D3` | `d3-class-layout-wrap` | Wrapper `<div>`s + `.cart-item`→`.basket-line`, `.order-row`→`.history-entry` with CSS aliases |
+| `D4` | `d4-copy-label-shift` | Deterministic visible label, button, and placeholder rewrites |
+| `D5` | `d5-combined-delayed-hydration` | `D1`–`D4` plus seed-bounded render delay (`120–300 ms`) and sticky-header height shift |
+| `D6` | `d6-checkout-total-bug` | Composable negative oracle: `placeOrder()` drops one unit of the first cart item's price |
+
+When active, order IDs use a deterministic Mulberry32 PRNG and timestamps use `2026-01-01T00:00:00.000Z`. Active profile metadata is **never** exposed in `/health`, `/healthz`, HTTP headers, HTML, `console.log`, or `window.__BENCHMARK_*`.
+
+```bash
+java -jar target/automatest-shop-demo.jar --benchmark-mutation-profile=D1 --benchmark-seed=42
+java -jar target/automatest-shop-demo.jar --benchmark-negative-oracle=D6 --benchmark-print-manifest
 ```
 
 ---

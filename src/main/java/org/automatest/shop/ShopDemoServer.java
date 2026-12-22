@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.Executors;
@@ -21,6 +22,10 @@ public final class ShopDemoServer {
     public static final String HEALTH_JSON =
             "{\"status\":\"UP\",\"app\":\"automatest-shop-demo\",\"version\":\"1.0.0\"}";
 
+    static final String RUNTIME_SCRIPT_PATH = "/__benchmark/runtime.js";
+    private static final String RUNTIME_SCRIPT_TAG =
+            "  <script src=\"" + RUNTIME_SCRIPT_PATH + "\"></script>\n";
+
     private static final String FAVICON_SVG =
             "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">"
             + "<rect width=\"64\" height=\"64\" rx=\"14\" fill=\"#0F172A\"/>"
@@ -29,8 +34,29 @@ public final class ShopDemoServer {
             + "</svg>";
 
     private final HttpServer server;
+    private final byte[] indexHtmlBytes;
+    private final byte[] stylesCssBytes;
+    private final byte[] appJsBytes;
+    private final byte[] runtimeJsBytes;
 
     public ShopDemoServer(int port) throws IOException {
+        this(port, BenchmarkConfig.disabled());
+    }
+
+    public ShopDemoServer(int port, BenchmarkConfig benchmarkConfig) throws IOException {
+        BenchmarkConfig config = benchmarkConfig != null ? benchmarkConfig : BenchmarkConfig.disabled();
+        byte[] rawIndexHtml = loadClasspathAsset("/static/index.html");
+        this.stylesCssBytes = loadClasspathAsset("/static/styles.css");
+        this.appJsBytes = loadClasspathAsset("/static/app.js");
+
+        if (config.isActive()) {
+            this.runtimeJsBytes = BenchmarkRuntimeScript.generate(config);
+            this.indexHtmlBytes = injectRuntimeScript(rawIndexHtml);
+        } else {
+            this.runtimeJsBytes = null;
+            this.indexHtmlBytes = rawIndexHtml;
+        }
+
         this.server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
         this.server.setExecutor(Executors.newVirtualThreadPerTaskExecutor());
         this.server.createContext("/", this::handleRequest);
@@ -127,19 +153,47 @@ public final class ShopDemoServer {
             }
 
             switch (path) {
-                case "/health" -> sendBytes(
+                case "/health", "/healthz" -> sendBytes(
                         exchange,
                         200,
                         "application/json; charset=utf-8",
                         HEALTH_JSON.getBytes(StandardCharsets.UTF_8),
                         method
                 );
-                case "/", "/index.html" -> serveClasspathAsset(
-                        exchange, "/static/index.html", "text/html; charset=utf-8", method);
-                case "/styles.css" -> serveClasspathAsset(
-                        exchange, "/static/styles.css", "text/css; charset=utf-8", method);
-                case "/app.js" -> serveClasspathAsset(
-                        exchange, "/static/app.js", "application/javascript; charset=utf-8", method);
+                case "/", "/index.html" -> sendBytes(
+                        exchange,
+                        200,
+                        "text/html; charset=utf-8",
+                        indexHtmlBytes,
+                        method
+                );
+                case "/styles.css" -> sendBytes(
+                        exchange,
+                        200,
+                        "text/css; charset=utf-8",
+                        stylesCssBytes,
+                        method
+                );
+                case "/app.js" -> sendBytes(
+                        exchange,
+                        200,
+                        "application/javascript; charset=utf-8",
+                        appJsBytes,
+                        method
+                );
+                case RUNTIME_SCRIPT_PATH -> {
+                    if (runtimeJsBytes == null) {
+                        sendNotFound(exchange, method);
+                    } else {
+                        sendBytes(
+                                exchange,
+                                200,
+                                "application/javascript; charset=utf-8",
+                                runtimeJsBytes,
+                                method
+                        );
+                    }
+                }
                 case "/favicon.ico" -> sendBytes(
                         exchange,
                         200,
@@ -147,34 +201,37 @@ public final class ShopDemoServer {
                         FAVICON_SVG.getBytes(StandardCharsets.UTF_8),
                         method
                 );
-                default -> sendBytes(
-                        exchange,
-                        404,
-                        "text/plain; charset=utf-8",
-                        "Not Found".getBytes(StandardCharsets.UTF_8),
-                        method
-                );
+                default -> sendNotFound(exchange, method);
             }
         } finally {
             exchange.close();
         }
     }
 
-    private void serveClasspathAsset(
-            HttpExchange exchange,
-            String resourcePath,
-            String contentType,
-            String method
-    ) throws IOException {
+    private static byte[] injectRuntimeScript(byte[] rawIndexHtml) {
+        String html = new String(rawIndexHtml, StandardCharsets.UTF_8);
+        int bodyCloseIdx = html.toLowerCase(Locale.ROOT).lastIndexOf("</body>");
+        if (bodyCloseIdx < 0) {
+            throw new IllegalStateException("Missing </body> marker in /static/index.html");
+        }
+        String injected = html.substring(0, bodyCloseIdx)
+                + RUNTIME_SCRIPT_TAG
+                + html.substring(bodyCloseIdx);
+        return injected.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static byte[] loadClasspathAsset(String resourcePath) throws IOException {
         try (InputStream in = ShopDemoServer.class.getResourceAsStream(resourcePath)) {
             if (in == null) {
-                sendBytes(exchange, 404, "text/plain; charset=utf-8",
-                        "Asset Not Found".getBytes(StandardCharsets.UTF_8), method);
-                return;
+                throw new IOException("Missing classpath asset: " + resourcePath);
             }
-            byte[] payload = in.readAllBytes();
-            sendBytes(exchange, 200, contentType, payload, method);
+            return in.readAllBytes();
         }
+    }
+
+    private void sendNotFound(HttpExchange exchange, String method) throws IOException {
+        sendBytes(exchange, 404, "text/plain; charset=utf-8",
+                "Not Found".getBytes(StandardCharsets.UTF_8), method);
     }
 
     private void sendBytes(
@@ -196,9 +253,31 @@ public final class ShopDemoServer {
         }
     }
 
+    static String buildManifest(BenchmarkConfig config) throws IOException {
+        byte[] indexBytes = loadClasspathAsset("/static/index.html");
+        byte[] appJs = loadClasspathAsset("/static/app.js");
+        byte[] stylesCss = loadClasspathAsset("/static/styles.css");
+        byte[] runtimeJs = config.isActive() ? BenchmarkRuntimeScript.generate(config) : null;
+        return config.buildManifestJson(indexBytes, appJs, stylesCss, runtimeJs);
+    }
+
     public static void main(String[] args) throws IOException {
+        BenchmarkConfig config;
+        try {
+            config = BenchmarkConfig.parse(args, System.getenv(), System.getProperties());
+        } catch (IllegalArgumentException ex) {
+            System.err.println("Invalid benchmark configuration: " + ex.getMessage());
+            System.exit(2);
+            return;
+        }
+
+        if (config.printManifest()) {
+            System.out.print(buildManifest(config));
+            return;
+        }
+
         int port = resolvePort(args, System.getenv(), System.getProperties());
-        ShopDemoServer app = new ShopDemoServer(port);
+        ShopDemoServer app = new ShopDemoServer(port, config);
         Runtime.getRuntime().addShutdownHook(new Thread(() -> app.stop(0), "shutdown-hook"));
         app.start();
         System.out.printf("Automatest Demo Shop listening on http://0.0.0.0:%d%n", app.getPort());
