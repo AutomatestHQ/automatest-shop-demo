@@ -1,0 +1,411 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Verify static assets match v1.0.0 byte-for-byte
+        run: |
+          diff_out="$(git diff v1.0.0 -- src/main/resources/static/)"
+          test -z "$diff_out"
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+
+      - name: Build and verify JAR
+        run: mvn -B -ntp verify package
+
+      - name: CLI manifest, fail-closed exit-2, and /healthz smoke
+        run: |
+          JAR=target/automatest-shop-demo.jar
+          m1="$(java -jar "$JAR" --benchmark-print-manifest)"
+          m2="$(java -jar "$JAR" --benchmark-print-manifest)"
+          test "$m1" = "$m2"
+          echo "$m1" | grep -q '"schema": "automatest-shop-demo.benchmark/v1"'
+          echo "$m1" | grep -q '"active": false'
+
+          d1a="$(java -jar "$JAR" --benchmark-mutation-profile=D1 --benchmark-seed=42 --benchmark-print-manifest)"
+          d1b="$(java -jar "$JAR" --benchmark-mutation-profile=D1 --benchmark-seed=42 --benchmark-print-manifest)"
+          test "$d1a" = "$d1b"
+          echo "$d1a" | grep -q '"mutationProfileName": "d1-id-rename"'
+
+          check_exit2() {
+            set +e
+            java -jar "$JAR" "$@" >/dev/null 2>&1
+            code=$?
+            set -e
+            test "$code" -eq 2
+          }
+          check_exit2 --benchmark-mutation-profile=D9
+          check_exit2 --benchmark-negative-oracle=D1
+          check_exit2 --benchmark-mutation-profile=D1 --benchmark-seed=-1
+          check_exit2 --benchmark-mutation-profile=D1 --benchmark-seed=18446744073709551616
+          check_exit2 --benchmark-seed=42
+          check_exit2 --benchmark-mutation-profile
+          check_exit2 --benchmark-print-manifest=true
+          check_exit2 -Dbenchmark.mutation.profile=bad
+
+          java -jar "$JAR" --port 18080 >/tmp/shop.log 2>&1 &
+          pid=$!
+          trap "kill $pid 2>/dev/null || true" EXIT
+          ok=0
+          for _ in $(seq 1 20); do
+            if curl -fsS http://127.0.0.1:18080/health >/dev/null && curl -fsS http://127.0.0.1:18080/healthz >/dev/null; then
+              ok=1
+              break
+            fi
+            sleep 0.1
+          done
+          test "$ok" -eq 1
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/__benchmark/runtime.js)" -eq 404
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/orders)" -eq 404
+          test "$(curl -sS -X POST -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/cart)" -eq 405
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Node VM behavioral smoke for D1-D6
+        run: |
+          node - <<'EOF'
+          const { spawn } = require('child_process');
+          const vm = require('vm');
+          const assert = require('assert');
+
+          function makeDom() {
+            const byId = new Map();
+            const all = [];
+            let observerCb = null;
+            function createEl(tag) {
+              const attrs = new Map();
+              const listeners = new Map();
+              const classes = new Set();
+              const children = [];
+              const el = {
+                tagName: tag.toUpperCase(),
+                nodeType: 1,
+                parentNode: null,
+                children,
+                dataset: {},
+                style: {},
+                value: '',
+                textContent: '',
+                contains: (n) => {
+                  if (n === el) return true;
+                  return children.some((c) => c.contains && c.contains(n));
+                },
+                classList: {
+                  add: (...cs) => cs.forEach((c) => classes.add(c)),
+                  remove: (...cs) => cs.forEach((c) => classes.delete(c)),
+                  contains: (c) => classes.has(c)
+                },
+                hasAttribute: (k) => attrs.has(k),
+                getAttribute: (k) => attrs.has(k) ? attrs.get(k) : null,
+                setAttribute: (k, v) => {
+                  const prev = attrs.get(k);
+                  attrs.set(k, String(v));
+                  if (k === 'id') {
+                    if (prev && byId.get(prev) === el) byId.delete(prev);
+                    byId.set(String(v), el);
+                  }
+                  if (k === 'class') {
+                    classes.clear();
+                    String(v).split(/\s+/).filter(Boolean).forEach((c) => classes.add(c));
+                  }
+                },
+                appendChild: (c) => { c.parentNode = el; children.push(c); all.push(c); return c; },
+                insertBefore: (n, ref) => {
+                  n.parentNode = el;
+                  const i = children.indexOf(ref);
+                  if (i >= 0) children.splice(i, 0, n); else children.push(n);
+                  all.push(n);
+                  return n;
+                },
+                addEventListener: (t, fn, cap) => {
+                  const list = listeners.get(t) || [];
+                  const item = { fn, cap: !!cap };
+                  if (cap) list.unshift(item); else list.push(item);
+                  listeners.set(t, list);
+                },
+                dispatchClick: (target) => {
+                  const list = listeners.get('click') || [];
+                  const ev = { target, preventDefault() {} };
+                  for (const h of list.filter((x) => x.cap)) h.fn(ev);
+                  for (const h of list.filter((x) => !x.cap)) h.fn(ev);
+                },
+                click: function () { this.dispatchClick(this); },
+                closest: (sel) => {
+                  if (sel === '[data-add-slug]' && el.hasAttribute('data-add-slug')) return el;
+                  if (sel === 'button[data-action]' && el.tagName === 'BUTTON' && el.hasAttribute('data-action')) return el;
+                  return el.parentNode ? el.parentNode.closest(sel) : null;
+                }
+              };
+              Object.defineProperty(el, 'className', {
+                get: () => [...classes].join(' '),
+                set: (v) => { classes.clear(); String(v || '').split(/\s+/).filter(Boolean).forEach((c) => classes.add(c)); }
+              });
+              Object.defineProperty(el, 'innerHTML', {
+                get: () => el._html || '',
+                set: (html) => {
+                  el._html = html;
+                  el.children.length = 0;
+                  const re = /<([a-z0-9]+)([^>]*)>([^<]*)/gi;
+                  const added = [];
+                  let m;
+                  while ((m = re.exec(html)) !== null) {
+                    const child = createEl(m[1]);
+                    const attrRe = /([a-z0-9-]+)="([^"]*)"/gi;
+                    let am;
+                    while ((am = attrRe.exec(m[2])) !== null) child.setAttribute(am[1], am[2]);
+                    if (m[3]) child.textContent = m[3];
+                    el.appendChild(child);
+                    added.push(child);
+                  }
+                  if (observerCb && added.length > 0) observerCb([{ target: el, addedNodes: added }]);
+                }
+              });
+              return el;
+            }
+            const head = createEl('head');
+            const body = createEl('body');
+            function matchSel(el, sel) {
+              sel = sel.trim();
+              if (sel === '[id]') return el.hasAttribute('id');
+              if (sel === '[name]') return el.hasAttribute('name');
+              if (sel === '[data-testid]') return el.hasAttribute('data-testid');
+              if (sel === 'label[for]') return el.tagName === 'LABEL' && el.hasAttribute('for');
+              if (sel === 'input[placeholder]') return el.tagName === 'INPUT' && el.hasAttribute('placeholder');
+              if (sel.startsWith('.')) return el.classList.contains(sel.slice(1));
+              return el.tagName.toLowerCase() === sel;
+            }
+            const document = {
+              head,
+              body,
+              activeElement: null,
+              createElement: createEl,
+              getElementById: (id) => byId.get(id) || null,
+              querySelectorAll: (sel) => {
+                const parts = sel.split(',');
+                return [...new Set(all)].filter((el) => parts.some((p) => matchSel(el, p)));
+              }
+            };
+            body.querySelectorAll = (sel) => {
+              const parts = sel.split(',');
+              return [...new Set(all)].filter((el) => body.contains(el) && el !== body && parts.some((p) => matchSel(el, p)));
+            };
+            const ids = [
+              ['login-view', 'login-view'], ['login-form', null], ['username', 'login-username'],
+              ['password', 'login-password'], ['login-error', 'login-error'], ['app-shell', 'app-shell'],
+              ['nav-user', 'nav-user'], ['nav-products', 'nav-products'], ['nav-cart', 'nav-cart'],
+              ['nav-orders', 'nav-orders'], ['logout-btn', 'logout-btn'], ['cart-badge', 'cart-count'],
+              ['products-section', 'products-section'], ['cart-section', 'cart-section'],
+              ['order-confirmation', 'order-confirmation'], ['orders-section', 'orders-section'],
+              ['search-input', 'search-input'], ['category-filter', 'category-filter'],
+              ['product-grid', 'product-grid'], ['empty-cart-msg', 'empty-cart-msg'],
+              ['cart-items', 'cart-items'], ['cart-total', 'cart-total'], ['shipping-panel', null],
+              ['full-name', 'shipping-name'], ['street-address', 'shipping-address'],
+              ['city', 'shipping-city'], ['country', 'shipping-country'],
+              ['place-order-btn', 'place-order-btn'], ['order-id', 'order-id'],
+              ['order-status', 'order-status'], ['order-total', 'order-total'],
+              ['view-orders-btn', 'view-orders-btn'], ['no-orders-msg', 'no-orders-msg'],
+              ['orders-list', 'orders-list'], ['clear-orders-btn', 'clear-orders-btn']
+            ];
+            for (const [id, tid] of ids) {
+              const el = createEl(id === 'place-order-btn' ? 'button' : (id === 'search-input' ? 'input' : 'div'));
+              el.setAttribute('id', id);
+              if (tid) el.setAttribute('data-testid', tid);
+              if (id === 'place-order-btn') el.textContent = 'Confirm Order';
+              if (id === 'search-input') el.setAttribute('placeholder', 'Search gear...');
+              if (id === 'country') el.value = 'Egypt';
+              if (id === 'shipping-panel') el.classList.add('shipping-panel');
+              body.appendChild(el);
+            }
+            const lbl = createEl('label');
+            lbl.setAttribute('for', 'username');
+            lbl.textContent = 'Email Address';
+            body.appendChild(lbl);
+            return { document, setObserver: (cb) => { observerCb = cb; } };
+          }
+
+          async function runCase(port, args, cart, expectedTotal, profile) {
+            const proc = spawn('java', ['-jar', 'target/automatest-shop-demo.jar', '--port', String(port), ...args]);
+            try {
+              let appJs = '', rtJs = '';
+              for (let i = 0; i < 30; i++) {
+                try {
+                  const r1 = await fetch(`http://127.0.0.1:${port}/app.js`);
+                  if (r1.ok) {
+                    appJs = await r1.text();
+                    const r2 = await fetch(`http://127.0.0.1:${port}/__benchmark/runtime.js`);
+                    if (r2.ok) rtJs = await r2.text();
+                    break;
+                  }
+                } catch {}
+                await new Promise((r) => setTimeout(r, 100));
+              }
+              assert.ok(appJs && rtJs, 'failed to fetch assets');
+              const { document, setObserver } = makeDom();
+              const lsMap = new Map();
+              function Storage() {}
+              Storage.prototype.getItem = function (k) { return lsMap.has(k) ? lsMap.get(k) : null; };
+              Storage.prototype.setItem = function (k, v) { lsMap.set(k, String(v)); };
+              Storage.prototype.removeItem = function (k) { lsMap.delete(k); };
+              const localStorage = new Storage();
+              const crypto = {
+                getRandomValues: (arr) => { for (let i = 0; i < arr.length; i++) arr[i] = i + 1; return arr; }
+              };
+              const ctx = {
+                document, localStorage, Storage, crypto, Math, Date, JSON, Array, Object, Number, String, Promise, Uint32Array,
+                location: { hash: '', pathname: '/' },
+                history: { replaceState() {} },
+                setTimeout: (fn) => { fn(); return 1; },
+                clearTimeout: () => {}
+              };
+              ctx.window = ctx;
+              ctx.MutationObserver = function (cb) {
+                this.observe = () => { setObserver(cb); };
+                this.disconnect = () => { setObserver(null); };
+              };
+              vm.createContext(ctx);
+              const origOrderBtn = document.getElementById('place-order-btn');
+              const origOrderTotal = document.getElementById('order-total');
+              const origGrid = document.getElementById('product-grid');
+              const origUser = document.getElementById('username');
+              const origSearch = document.getElementById('search-input');
+              vm.runInContext(appJs, ctx);
+              vm.runInContext(rtJs, ctx);
+
+              if (profile === 'D1' || profile === 'D5') {
+                assert.notStrictEqual(origUser.getAttribute('id'), 'username');
+                assert.strictEqual(document.querySelectorAll('label[for]')[0].getAttribute('for'), origUser.getAttribute('id'));
+              }
+              if (profile === 'D2' || profile === 'D5') assert.notStrictEqual(origUser.getAttribute('data-testid'), 'login-username');
+              if (profile === 'D3' || profile === 'D5') assert.ok(document.querySelectorAll('.layout-frame').length >= 1);
+              if (profile === 'D4' || profile === 'D5') {
+                assert.strictEqual(origOrderBtn.textContent, 'Submit Order');
+                assert.strictEqual(origSearch.getAttribute('placeholder'), 'Find equipment...');
+              }
+
+              // Direct manual localStorage write must never be corrupted by D6.
+              const seededOrders = [{ orderId: 'ORD-SEEDED01', total: '$500.00', items: cart }];
+              localStorage.setItem('automatest_orders', JSON.stringify(seededOrders));
+              assert.strictEqual(JSON.parse(localStorage.getItem('automatest_orders'))[0].total, '$500.00');
+              localStorage.removeItem('automatest_orders');
+
+              // Delegation survival for add-to-cart under D1-D5.
+              localStorage.setItem('automatest_cart', JSON.stringify(cart));
+              const addBtn = document.createElement('button');
+              addBtn.setAttribute('data-add-slug', 'desk-mat');
+              origGrid.appendChild(addBtn);
+              origGrid.dispatchClick(addBtn);
+              assert.ok(JSON.parse(localStorage.getItem('automatest_cart')).some((x) => x.slug === 'desk-mat'));
+
+              localStorage.setItem('automatest_cart', JSON.stringify(cart));
+              origOrderBtn.click();
+              const orders = JSON.parse(localStorage.getItem('automatest_orders'));
+              assert.strictEqual(orders.length, 1);
+              assert.strictEqual(orders[0].createdAt, '2026-01-01T00:00:00.000Z');
+              assert.ok(/^ORD-[A-Z2-9]{8}$/.test(orders[0].orderId));
+              assert.strictEqual(orders[0].total, expectedTotal, `unexpected order total for ${args.join(' ')}`);
+              assert.strictEqual(origOrderTotal.textContent, expectedTotal, `unexpected confirmation total for ${args.join(' ')}`);
+              return orders[0].orderId;
+            } finally {
+              proc.kill();
+            }
+          }
+
+          (async () => {
+            const twoItems = [
+              { slug: 'mechanical-keyboard', title: 'KB', price: 149, qty: 1 },
+              { slug: 'wireless-mouse', title: 'Mouse', price: 89, qty: 1 }
+            ];
+            const oneItem = [{ slug: 'mechanical-keyboard', title: 'KB', price: 149, qty: 1 }];
+            const qtyTwo = [{ slug: 'mechanical-keyboard', title: 'KB', price: 149, qty: 2 }];
+            let port = 18100;
+            for (const p of ['D1', 'D2', 'D3', 'D4', 'D5']) {
+              await runCase(port++, [`--benchmark-mutation-profile=${p}`, '--benchmark-seed=42'], twoItems, '$238.00', p);
+            }
+            const id1 = await runCase(port++, ['--benchmark-negative-oracle=D6', '--benchmark-seed=42'], twoItems, '$89.00', 'D6');
+            const id2 = await runCase(port++, ['--benchmark-negative-oracle=D6', '--benchmark-seed=42'], oneItem, '$0.00', 'D6');
+            await runCase(port++, ['--benchmark-negative-oracle=D6', '--benchmark-seed=42'], qtyTwo, '$149.00', 'D6');
+            assert.strictEqual(id1, id2, 'orderId must be deterministic for identical seed');
+            await runCase(port++, ['--benchmark-mutation-profile=D5', '--benchmark-negative-oracle=D6', '--benchmark-seed=42'], twoItems, '$89.00', 'D5');
+            console.log('Node VM D1-D6 smoke passed');
+          })().catch((e) => { console.error(e); process.exit(1); });
+          EOF
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build hardened image
+        run: docker build -t automatest-shop-demo:ci .
+
+      - name: Verify non-root user
+        run: test "$(docker run --rm --entrypoint id automatest-shop-demo:ci -u)" = "10001"
+
+      - name: Verify Docker invalid-arg fails closed with exit 2
+        run: |
+          set +e
+          docker run --rm automatest-shop-demo:ci --benchmark-mutation-profile=D9 >/dev/null 2>&1
+          code=$?
+          set -e
+          test "$code" -eq 2
+
+      - name: Smoke OFF, D1, and D6 containers
+        run: |
+          expected_health='{"status":"UP","app":"automatest-shop-demo","version":"1.0.0"}'
+          wait_ready() {
+            local port="$1"
+            for _ in $(seq 1 20); do
+              if curl -fsS "http://127.0.0.1:${port}/healthz" >/dev/null; then
+                return 0
+              fi
+              sleep 0.1
+            done
+            return 1
+          }
+          check_no_leak() {
+            local port="$1"
+            for ep in /health /healthz; do
+              body="$(curl -fsS "http://127.0.0.1:${port}${ep}")"
+              test "$body" = "$expected_health"
+              hdrs="$(curl -fsSI "http://127.0.0.1:${port}${ep}")"
+              ! printf '%s\n%s\n' "$body" "$hdrs" | grep -qiE 'd[1-6]|seed|oracle|mutationprofile|negativeoracle'
+            done
+          }
+
+          docker run -d --name shop-off -p 18200:8080 automatest-shop-demo:ci
+          trap "docker rm -f shop-off shop-d1 shop-d6 >/dev/null 2>&1 || true" EXIT
+          wait_ready 18200
+          check_no_leak 18200
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18200/__benchmark/runtime.js)" -eq 404
+
+          docker run -d --name shop-d1 -p 18201:8080 automatest-shop-demo:ci --benchmark-mutation-profile=D1 --benchmark-seed=42
+          wait_ready 18201
+          check_no_leak 18201
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18201/__benchmark/runtime.js)" -eq 200
+
+          docker run -d --name shop-d6 -p 18202:8080 automatest-shop-demo:ci --benchmark-negative-oracle=D6 --benchmark-seed=42
+          wait_ready 18202
+          check_no_leak 18202
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18202/__benchmark/runtime.js)" -eq 200
