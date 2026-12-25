@@ -6,6 +6,7 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.io.InputStream;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
@@ -14,6 +15,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.regex.Pattern;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -23,13 +25,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class ShopDemoServerTest {
 
-    // SHA-256 digests of the untouched v1.0.0 static assets.
-    private static final String V1_INDEX_SHA256 =
-            "1390c5ced72157350920004086f49f30ca4ccaeb63e80ed8dbda5199f9d0bba7";
+    // SHA-256 digest of the untouched v1.0.0 app.js contract asset.
     private static final String V1_APP_JS_SHA256 =
             "cbe6301d04b7de6f54530bc691929bf6df0ac91d45676a0c4275f82458afc834";
-    private static final String V1_STYLES_SHA256 =
-            "243c9ac4fc2c37b5e78700899b3f32bbbf6be1b97bc4f04eef712b6b8851e6df";
 
     private ShopDemoServer server;
     private HttpClient client;
@@ -102,10 +100,40 @@ class ShopDemoServerTest {
     }
 
     @Test
-    void zeroFlagStaticAssetsMatchV100DigestsAndDisableRuntimeEndpoint() throws Exception {
-        assertEquals(V1_INDEX_SHA256, BenchmarkConfig.sha256Hex(getBytes("/")));
+    void zeroFlagStaticAssetsMatchClasspathAndDisableRuntimeEndpoint() throws Exception {
+        assertArrayEquals(loadClasspathBytes("/static/index.html"), getBytes("/"));
         assertEquals(V1_APP_JS_SHA256, BenchmarkConfig.sha256Hex(getBytes("/app.js")));
-        assertEquals(V1_STYLES_SHA256, BenchmarkConfig.sha256Hex(getBytes("/styles.css")));
+        assertArrayEquals(loadClasspathBytes("/static/styles.css"), getBytes("/styles.css"));
+
+        byte[] expectedFavicon = loadClasspathBytes("/static/favicon.svg");
+        for (String faviconPath : List.of("/favicon.svg", "/favicon.ico")) {
+            HttpResponse<byte[]> favResp = client.send(
+                    HttpRequest.newBuilder(URI.create(baseUrl + faviconPath)).GET().build(),
+                    HttpResponse.BodyHandlers.ofByteArray()
+            );
+            assertEquals(200, favResp.statusCode());
+            assertEquals("no-store", favResp.headers().firstValue("Cache-Control").orElse(""));
+            assertEquals("image/svg+xml; charset=utf-8",
+                    favResp.headers().firstValue("Content-Type").orElse(""));
+            assertArrayEquals(expectedFavicon, favResp.body());
+
+            HttpResponse<Void> favHead = client.send(
+                    HttpRequest.newBuilder(URI.create(baseUrl + faviconPath))
+                            .method("HEAD", HttpRequest.BodyPublishers.noBody())
+                            .build(),
+                    HttpResponse.BodyHandlers.discarding()
+            );
+            assertEquals(200, favHead.statusCode());
+            assertEquals("image/svg+xml; charset=utf-8",
+                    favHead.headers().firstValue("Content-Type").orElse(""));
+        }
+
+        HttpResponse<String> htmlResp = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/")).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertFalse(htmlResp.body().contains("/__benchmark/runtime.js"));
+        assertNoOracleLeak(htmlResp.body(), true);
 
         HttpResponse<String> runtimeResp = client.send(
                 HttpRequest.newBuilder(URI.create(baseUrl + "/__benchmark/runtime.js")).GET().build(),
@@ -123,6 +151,12 @@ class ShopDemoServerTest {
         assertEquals(200, htmlResp.statusCode());
         String html = htmlResp.body();
         assertTrue(html.contains("<title>Automatest Demo Shop — Pure Selenium Testbed</title>"));
+        assertTrue(html.contains("data-geometry=\"caliber-v1\""));
+        assertTrue(html.contains("<meta name=\"color-scheme\" content=\"light dark\">"));
+        assertTrue(html.contains("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">"));
+        assertTrue(html.contains("<link rel=\"stylesheet\" href=\"/styles.css\">"));
+        assertTrue(html.contains("<script src=\"/app.js\"></script>"));
+        assertFalse(html.contains("data:image/svg+xml"));
         for (String marker : List.of(
                 "data-testid=\"login-view\"",
                 "data-testid=\"login-username\"",
@@ -157,6 +191,7 @@ class ShopDemoServerTest {
                 "data-testid=\"view-orders-btn\"",
                 "data-testid=\"orders-section\"",
                 "data-testid=\"no-orders-msg\"",
+                "data-testid=\"orders-list\"",
                 "data-testid=\"clear-orders-btn\""
         )) {
             assertTrue(html.contains(marker), "Missing HTML marker: " + marker);
@@ -167,7 +202,17 @@ class ShopDemoServerTest {
                 HttpResponse.BodyHandlers.ofString()
         );
         assertEquals(200, cssResp.statusCode());
-        assertTrue(cssResp.body().contains("min-height: 380px"));
+        assertTrue(Pattern.compile("\\.product-card\\s*\\{[^}]*min-height:\\s*380px\\s*(?:;|})")
+                .matcher(cssResp.body()).find(), "Missing min-height: 380px on .product-card");
+        assertTrue(cssResp.body().contains("@media (prefers-color-scheme: dark)"));
+        assertTrue(cssResp.body().contains("#0F172A"));
+        assertTrue(cssResp.body().contains("#005596"));
+        assertTrue(cssResp.body().contains("#C4162A"));
+        assertTrue(cssResp.body().contains(".cart-item"));
+        assertTrue(cssResp.body().contains(".order-row"));
+        assertTrue(cssResp.body().contains(".order-row-id"));
+        assertTrue(cssResp.body().contains(".order-row-status"));
+        assertTrue(cssResp.body().contains(".order-row-total"));
 
         HttpResponse<String> jsResp = client.send(
                 HttpRequest.newBuilder(URI.create(baseUrl + "/app.js")).GET().build(),
@@ -191,6 +236,31 @@ class ShopDemoServerTest {
         )) {
             assertTrue(js.contains(slug), "Missing product slug: " + slug);
         }
+        assertTrue(js.contains("automatest_user"));
+        assertTrue(js.contains("automatest_cart"));
+        assertTrue(js.contains("automatest_orders"));
+        assertTrue(js.contains("Invalid email or password. Please try again."));
+        assertTrue(js.contains("Automatest Student"));
+        assertTrue(js.contains("QA Engineer"));
+        assertTrue(html.contains("Your cart is empty."));
+        assertTrue(html.contains("id=\"order-status\" data-testid=\"order-status\" class=\"status-badge\">Confirmed</span>"));
+        assertTrue(html.contains("value=\"Automatest Student\""));
+        assertTrue(html.contains("value=\"Sheikh Zayed Tech Park, Building 4\""));
+        assertTrue(html.contains("value=\"Giza\""));
+        assertTrue(html.contains("<option value=\"Egypt\" selected>Egypt</option>"));
+        assertTrue(html.contains("id=\"login-form\""));
+        assertTrue(html.contains("id=\"app-shell\""));
+        assertTrue(html.contains("id=\"cart-items\""));
+        assertTrue(html.contains("id=\"shipping-panel\""));
+        assertTrue(html.contains("id=\"no-orders-msg\""));
+        assertTrue(html.contains("id=\"orders-list\""));
+        assertTrue(html.contains("id=\"login-btn\""));
+        assertTrue(html.contains("id=\"cart-badge\""));
+        assertTrue(html.contains("id=\"nav-user\""));
+        assertTrue(html.contains("id=\"full-name\""));
+        assertTrue(html.contains("id=\"street-address\""));
+        assertTrue(html.contains("id=\"city\""));
+        assertTrue(html.contains("id=\"country\""));
     }
 
     @Test
@@ -386,15 +456,22 @@ class ShopDemoServerTest {
         assertTrue(manifestA.contains("\"healthVersion\": \"1.0.0\""));
         assertTrue(manifestA.contains("\"mutationProfileName\": \"d5-combined-delayed-hydration\""));
         assertTrue(manifestA.contains("\"negativeOracleName\": \"d6-checkout-total-bug\""));
-        assertTrue(manifestA.contains(V1_INDEX_SHA256));
+        assertTrue(manifestA.contains(BenchmarkConfig.sha256Hex(loadClasspathBytes("/static/index.html"))));
         assertTrue(manifestA.contains(V1_APP_JS_SHA256));
-        assertTrue(manifestA.contains(V1_STYLES_SHA256));
+        assertTrue(manifestA.contains(BenchmarkConfig.sha256Hex(loadClasspathBytes("/static/styles.css"))));
         assertTrue(manifestA.contains(BenchmarkConfig.sha256Hex(rtA)));
 
         String offManifest = ShopDemoServer.buildManifest(BenchmarkConfig.disabled());
         assertTrue(offManifest.contains("\"active\": false"));
         assertTrue(offManifest.contains("\"runtimeScriptSha256\": null"));
         assertTrue(offManifest.contains("\"seed\": null"));
+    }
+
+    private static byte[] loadClasspathBytes(String path) throws Exception {
+        try (InputStream in = ShopDemoServerTest.class.getResourceAsStream(path)) {
+            assertTrue(in != null, "Missing classpath resource: " + path);
+            return in.readAllBytes();
+        }
     }
 
     private byte[] getBytes(String path) throws Exception {

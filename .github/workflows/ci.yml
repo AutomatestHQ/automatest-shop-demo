@@ -18,10 +18,201 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Verify static assets match v1.0.0 byte-for-byte
+      - name: Verify immutable v1.0.0 and v1.1.0 release tags
         run: |
-          diff_out="$(git diff v1.0.0 -- src/main/resources/static/)"
-          test -z "$diff_out"
+          test "$(git rev-parse refs/tags/v1.0.0)" = "071a75e383c0ca90fa1ec40657dfa44727f2f019"
+          test "$(git rev-parse 'refs/tags/v1.0.0^{commit}')" = "2573a3d4dd9848b614640385979e781f645b1470"
+          test "$(git rev-parse refs/tags/v1.1.0)" = "8c7a5e50c0e7757ea9958ecf9dea380010e3688c"
+          test "$(git rev-parse 'refs/tags/v1.1.0^{commit}')" = "1192b13a29068a53b98a3b0ffabf866e53328d7f"
+          git diff --exit-code refs/tags/v1.0.0 -- src/main/resources/static/app.js
+
+      - name: Verify Caliber v2.0 zero-leak brand palette
+        run: |
+          python3 - <<'EOF'
+          import re
+          import sys
+          from pathlib import Path
+
+          text_exts = {".java", ".html", ".css", ".js", ".svg", ".xml", ".properties", ".txt", ".md"}
+          banned_hexes = [
+              "06080D", "10141C", "161C28", "F2F7FF", "FF3B4D", "2F7DFF", "61D4FF", "1B5FD6",
+              "0A6FBF", "0060A8", "006EC0", "0162AB", "00E5FF", "474747", "484848", "083344",
+              "06B6D4", "0B1220", "07111F", "102A31", "00263F", "AF0505", "FFB547", "FFC46B",
+              "7FD8C4", "4CC2FF", "8CC8FF", "7CC4FA", "F5FDFF", "DFF5F4", "0EA5E9", "14B8A6",
+              "0284C7", "0D9488", "0F766E", "DC2626", "7DD3FC", "FCA5A5", "F87171", "FEF2F2",
+              "FECACA", "526378",
+          ]
+          banned_rgb_set = {
+              (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
+              for h in banned_hexes
+          }
+          hex_pat = re.compile(
+              r"(?:#|%23)(?:" + "|".join(banned_hexes) + r")(?:[0-9a-f]{2})?(?![0-9a-f])",
+              re.IGNORECASE,
+          )
+          rgb_fn_pat = re.compile(r"\brgba?\(([^)]*)\)", re.IGNORECASE | re.DOTALL)
+          chan_pat = re.compile(r"^[+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?%?$", re.IGNORECASE)
+
+          def parse_channel(token):
+              if not chan_pat.match(token):
+                  return None
+              if token.endswith("%"):
+                  val = float(token[:-1]) * 2.55
+              else:
+                  val = float(token)
+              return round(val)
+
+          violations = []
+          for path in sorted(Path("src").rglob("*")):
+              if not path.is_file() or path.suffix.lower() not in text_exts:
+                  continue
+              text = path.read_text(encoding="utf-8")
+              for m in hex_pat.finditer(text):
+                  lineno = text.count("\n", 0, m.start()) + 1
+                  violations.append(f"{path}:{lineno}: forbidden hex {m.group(0)}")
+              for m in rgb_fn_pat.finditer(text):
+                  body = m.group(1).strip()
+                  parts = [p for p in re.split(r"[\s,/]+", body) if p]
+                  if len(parts) >= 3:
+                      triple = tuple(parse_channel(p) for p in parts[:3])
+                      if None not in triple and triple in banned_rgb_set:
+                          lineno = text.count("\n", 0, m.start()) + 1
+                          violations.append(f"{path}:{lineno}: forbidden rgb {m.group(0)!r}")
+
+          css = Path("src/main/resources/static/styles.css").read_text(encoding="utf-8")
+          css_nc = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+          dark_accent_override = False
+          for m in re.finditer(r"@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{", css_nc):
+              depth = 1
+              idx = m.end()
+              while idx < len(css_nc) and depth > 0:
+                  if css_nc[idx] == "{":
+                      depth += 1
+                  elif css_nc[idx] == "}":
+                      depth -= 1
+                  idx += 1
+              dark_block = css_nc[m.end():idx - 1]
+              if re.search(r"#00335C\b", dark_block, re.IGNORECASE):
+                  violations.append("styles.css: forbidden #00335C inside dark-mode block")
+              if re.search(r"--accent-hover\s*:", dark_block):
+                  dark_accent_override = True
+          if re.search(r"var\(\s*--accent-hover\s*\)", css_nc) and not dark_accent_override:
+              violations.append("styles.css: dark-mode must override --accent-hover away from #00335C")
+
+          if violations:
+              print("\n".join(violations), file=sys.stderr)
+              sys.exit(1)
+          print(f"Caliber v2.0 zero-leak check passed ({len(banned_hexes)} hex+rgb colors).")
+          EOF
+
+      - name: Verify frozen course DOM selectors, routes, and localStorage contract
+        run: |
+          python3 - <<'EOF'
+          import re
+          from pathlib import Path
+
+          html = Path("src/main/resources/static/index.html").read_text(encoding="utf-8")
+          js = Path("src/main/resources/static/app.js").read_text(encoding="utf-8")
+          css = Path("src/main/resources/static/styles.css").read_text(encoding="utf-8")
+          css_nc = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
+          server = Path("src/main/java/org/automatest/shop/ShopDemoServer.java").read_text(encoding="utf-8")
+
+          required_html = [
+              'data-geometry="caliber-v1"',
+              '<meta name="color-scheme" content="light dark">',
+              '<link rel="icon" type="image/svg+xml" href="/favicon.svg">',
+              '<link rel="stylesheet" href="/styles.css">',
+              '<script src="/app.js"></script>',
+              'id="login-view"', 'id="login-form"', 'id="username"', 'id="password"',
+              'id="login-btn"', 'id="login-error"', 'id="app-shell"', 'id="nav-user"',
+              'id="nav-products"', 'id="nav-cart"', 'id="cart-badge"', 'id="nav-orders"',
+              'id="logout-btn"', 'id="products-section"', 'id="search-input"',
+              'id="category-filter"', 'id="product-grid"', 'id="cart-section"',
+              'id="empty-cart-msg"', 'id="cart-items"', 'id="cart-total"',
+              'id="shipping-panel"', 'id="full-name"', 'id="street-address"',
+              'id="city"', 'id="country"', 'id="place-order-btn"',
+              'id="order-confirmation"', 'id="order-id"', 'id="order-status"',
+              'id="order-total"', 'id="view-orders-btn"', 'id="orders-section"',
+              'id="no-orders-msg"', 'id="orders-list"', 'id="clear-orders-btn"',
+              'name="username"', 'name="password"', 'name="fullName"',
+              'name="streetAddress"', 'name="city"', 'name="country"',
+              'for="username"', 'for="password"', 'for="full-name"',
+              'for="street-address"', 'for="city"', 'for="country"',
+              'id="login-btn" data-testid="login-submit" type="submit"',
+              'id="app-shell" data-testid="app-shell" class="app-shell hidden"',
+              'id="login-error" data-testid="login-error" role="alert" class="login-error hidden"',
+              'id="cart-section" data-testid="cart-section" class="view-section hidden"',
+              'id="shipping-panel" class="shipping-panel hidden"',
+              'id="order-confirmation" data-testid="order-confirmation" class="view-section hidden"',
+              'id="orders-section" data-testid="orders-section" class="view-section hidden"',
+              'data-testid="login-view"', 'data-testid="login-username"',
+              'data-testid="login-password"', 'data-testid="login-submit"',
+              'data-testid="login-error"', 'data-testid="app-shell"',
+              'data-testid="nav-user"', 'data-testid="nav-products"',
+              'data-testid="nav-cart"', 'data-testid="cart-count"',
+              'data-testid="nav-orders"', 'data-testid="logout-btn"',
+              'data-testid="products-section"', 'data-testid="search-input"',
+              'data-testid="category-filter"', 'data-testid="product-grid"',
+              'data-testid="cart-section"', 'data-testid="empty-cart-msg"',
+              'data-testid="cart-items"', 'data-testid="cart-total"',
+              'data-testid="shipping-name"', 'data-testid="shipping-address"',
+              'data-testid="shipping-city"', 'data-testid="shipping-country"',
+              'data-testid="place-order-btn"', 'data-testid="order-confirmation"',
+              'data-testid="confirmation-heading"', 'data-testid="order-id"',
+              'data-testid="order-status"', 'data-testid="order-total"',
+              'data-testid="view-orders-btn"', 'data-testid="orders-section"',
+              'data-testid="no-orders-msg"', 'data-testid="orders-list"',
+              'data-testid="clear-orders-btn"',
+              'value="Automatest Student"',
+              'value="Sheikh Zayed Tech Park, Building 4"',
+              'value="Giza"',
+              '<option value="Egypt" selected>Egypt</option>',
+              '<option value="United Arab Emirates">United Arab Emirates</option>',
+              '<option value="Saudi Arabia">Saudi Arabia</option>',
+              '<option value="United States">United States</option>',
+              '<option value="Germany">Germany</option>',
+              '<option value="all">All Categories</option>',
+              '<option value="peripherals">Peripherals</option>',
+              '<option value="displays">Displays</option>',
+              '<option value="ergonomics">Ergonomics</option>',
+              'id="order-status" data-testid="order-status" class="status-badge">Confirmed</span>',
+              'Your cart is empty.', 'No orders placed yet.', 'Order Confirmed!',
+              'Sign In', 'Confirm Order', 'Clear Orders', 'View Orders History', 'Logout',
+              'placeholder="Search gear..."', 'placeholder="student@automatest.org"',
+              'student@automatest.org', 'Selenium2026!',
+              'engineer@automatest.org', 'PureWebDriver25!',
+              'Automatest Student',
+          ]
+          for marker in required_html:
+              assert marker in html, f"Missing HTML contract marker: {marker}"
+
+          required_js = [
+              'automatest_user', 'automatest_cart', 'automatest_orders',
+              'id="add-\' + p.slug + \'"', 'data-testid="product-card-\' + p.slug + \'"',
+              'data-testid="qty-inc-', 'data-testid="qty-dec-',
+              'data-testid="remove-item-', 'data-testid="cart-qty-',
+              'data-testid="cart-item-', 'class="cart-item"', 'class="order-row"',
+              'class="order-row-id"', 'class="order-row-status"', 'class="order-row-total"',
+              'laptop-stand', 'mechanical-keyboard', '4k-monitor', 'ergonomic-footrest',
+              'Invalid email or password. Please try again.', 'QA Engineer', 'ORD-',
+          ]
+          for marker in required_js:
+              assert marker in js, f"Missing JS contract marker: {marker}"
+
+          card_blocks = re.findall(r"\.product-card\s*\{([^}]*)\}", css_nc)
+          assert any(re.search(r"min-height:\s*380px\s*(?:;|$)", b) for b in card_blocks), \
+              "Missing min-height: 380px on .product-card"
+          for b in card_blocks:
+              for mh in re.findall(r"min-height\s*:\s*([^;]+)", b):
+                  assert mh.strip() == "380px", f"Unexpected .product-card min-height override: {mh}"
+
+          for pat in [r"@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)", r"\.cart-item(?![-\w])", r"\.order-row(?![-\w])", r"\.order-row-id(?![-\w])", r"\.order-row-status(?![-\w])", r"\.order-row-total(?![-\w])"]:
+              assert re.search(pat, css_nc), f"Missing CSS contract selector: {pat}"
+
+          for route in ['"/health", "/healthz"', '"/", "/index.html"', '"/styles.css"', '"/app.js"', '"/favicon.ico", "/favicon.svg"']:
+              assert route in server, f"Missing server route: {route}"
+          print("Course DOM/route/localStorage contract verified.")
+          EOF
 
       - uses: actions/setup-java@v4
         with:
@@ -74,6 +265,12 @@ jobs:
             sleep 0.1
           done
           test "$ok" -eq 1
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/favicon.svg)" -eq 200
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/favicon.ico)" -eq 200
+          fav_svg_hdrs="$(curl -fsSI http://127.0.0.1:18080/favicon.svg)"
+          printf '%s\n' "$fav_svg_hdrs" | grep -qi 'content-type: image/svg+xml'
+          fav_ico_hdrs="$(curl -fsSI http://127.0.0.1:18080/favicon.ico)"
+          printf '%s\n' "$fav_ico_hdrs" | grep -qi 'content-type: image/svg+xml'
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/__benchmark/runtime.js)" -eq 404
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/orders)" -eq 404
           test "$(curl -sS -X POST -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/cart)" -eq 405
