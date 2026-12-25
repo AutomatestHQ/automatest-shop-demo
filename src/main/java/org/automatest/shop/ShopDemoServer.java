@@ -26,17 +26,11 @@ public final class ShopDemoServer {
     private static final String RUNTIME_SCRIPT_TAG =
             "  <script src=\"" + RUNTIME_SCRIPT_PATH + "\"></script>\n";
 
-    private static final String FAVICON_SVG =
-            "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 64 64\">"
-            + "<rect width=\"64\" height=\"64\" rx=\"14\" fill=\"#0F172A\"/>"
-            + "<path d=\"M18 44L32 16l14 28h-7.5L32 30.5 25.5 44H18z\" fill=\"#0EA5E9\"/>"
-            + "<circle cx=\"32\" cy=\"45\" r=\"4\" fill=\"#14B8A6\"/>"
-            + "</svg>";
-
     private final HttpServer server;
     private final byte[] indexHtmlBytes;
     private final byte[] stylesCssBytes;
     private final byte[] appJsBytes;
+    private final byte[] faviconSvgBytes;
     private final byte[] runtimeJsBytes;
 
     public ShopDemoServer(int port) throws IOException {
@@ -48,6 +42,7 @@ public final class ShopDemoServer {
         byte[] rawIndexHtml = loadClasspathAsset("/static/index.html");
         this.stylesCssBytes = loadClasspathAsset("/static/styles.css");
         this.appJsBytes = loadClasspathAsset("/static/app.js");
+        this.faviconSvgBytes = loadClasspathAsset("/static/favicon.svg");
 
         if (config.isActive()) {
             this.runtimeJsBytes = BenchmarkRuntimeScript.generate(config);
@@ -194,11 +189,11 @@ public final class ShopDemoServer {
                         );
                     }
                 }
-                case "/favicon.ico" -> sendBytes(
+                case "/favicon.ico", "/favicon.svg" -> sendBytes(
                         exchange,
                         200,
                         "image/svg+xml; charset=utf-8",
-                        FAVICON_SVG.getBytes(StandardCharsets.UTF_8),
+                        faviconSvgBytes,
                         method
                 );
                 default -> sendNotFound(exchange, method);

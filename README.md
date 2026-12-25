@@ -93,7 +93,7 @@ GET /healthz
 
 ## Opt-In Benchmark Profiles (`v1.1.0+`)
 
-Benchmark profiles are **strictly OFF by default** so zero-flag student startup remains byte-for-byte identical to `v1.0.0` (including `/static/index.html`, `/static/app.js`, and `/static/styles.css`).
+Benchmark profiles are **strictly OFF by default** so zero-flag student startup serves the unmodified classpath static assets (`index.html`, `app.js`, `styles.css`, and `favicon.svg`) with `/__benchmark/runtime.js` disabled (`404`). Released git tags **`v1.0.0`** (Course Repo B immutable pin) and **`v1.1.0`** (`AutomatestBench` immutable pin) remain permanently frozen and unmodified while `main` tracks the Caliber Design System v2.0 UI (with zero breaking DOM ID, `data-testid`, existing contract selector, slug, `localStorage`, copy, or existing route changes; adds `/favicon.svg`).
 
 | CLI Flag | Env Var | JVM Property | Allowed Values | Default |
 | --- | --- | --- | --- | --- |
