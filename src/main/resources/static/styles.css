@@ -828,6 +828,27 @@ code, .mono {
   color: var(--text-primary);
 }
 
+@media (max-width: 520px) {
+  .login-card {
+    padding: 24px 20px;
+  }
+
+  .hint-grid,
+  .form-row,
+  .confirmation-details {
+    grid-template-columns: 1fr;
+  }
+
+  .hint-account code {
+    overflow-wrap: anywhere;
+  }
+
+  .cart-item,
+  .order-row {
+    flex-wrap: wrap;
+  }
+}
+
 .primary-btn:focus-visible,
 .add-to-cart-btn:focus-visible,
 .nav-btn:focus-visible,
