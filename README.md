@@ -1,3 +1,9 @@
+<div align="center">
+  <a href="https://www.automatest.org/">
+    <img src="https://raw.githubusercontent.com/AutomatestHQ/.github/main/profile/assets/automatest-wordmark-clean.png" alt="Automa-test — Caliber Design System v2.0" width="380">
+  </a>
+</div>
+
 # Automatest Demo Shop (`automatest-shop-demo`)
 
 A zero-dependency, instant-starting **Java 25** demo e-commerce web application built specifically for **pure Selenium WebDriver** practice and CI grid automation.
