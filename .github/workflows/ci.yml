@@ -121,6 +121,7 @@ jobs:
               'data-geometry="caliber-v1"',
               '<meta name="color-scheme" content="light dark">',
               '<link rel="icon" type="image/svg+xml" href="/favicon.svg">',
+              '<link rel="stylesheet" href="/fonts/caliber-duo.css">',
               '<link rel="stylesheet" href="/styles.css">',
               '<script src="/app.js"></script>',
               'id="login-view"', 'id="login-form"', 'id="username"', 'id="password"',
@@ -209,9 +210,56 @@ jobs:
           for pat in [r"@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)", r"\.cart-item(?![-\w])", r"\.order-row(?![-\w])", r"\.order-row-id(?![-\w])", r"\.order-row-status(?![-\w])", r"\.order-row-total(?![-\w])"]:
               assert re.search(pat, css_nc), f"Missing CSS contract selector: {pat}"
 
-          for route in ['"/health", "/healthz"', '"/", "/index.html"', '"/styles.css"', '"/app.js"', '"/favicon.ico", "/favicon.svg"']:
+          for route in ['"/health", "/healthz"', '"/", "/index.html"', '"/styles.css"', '"/app.js"', '"/favicon.ico", "/favicon.svg"', '"/fonts/caliber-duo.css"', '"/automatest-lockup-light.svg"', '"/automatest-lockup-dark.svg"']:
               assert route in server, f"Missing server route: {route}"
           print("Course DOM/route/localStorage contract verified.")
+          EOF
+
+      - name: Verify Caliber Duo fonts, lockups, and retired-token hygiene
+        run: |
+          if git grep -in 'automa[-]test'; then
+            echo "Forbidden hyphenated brand token found" >&2
+            exit 1
+          fi
+          if git grep -in 'IBM Plex' -- src README.md; then
+            echo "Forbidden IBM Plex reference found" >&2
+            exit 1
+          fi
+          python3 - <<'EOF'
+          import hashlib, json, re, struct
+          from pathlib import Path
+
+          for name in ("automatest-lockup-light.svg", "automatest-lockup-dark.svg"):
+              brand_file = Path("assets/brand") / name
+              static_file = Path("src/main/resources/static") / name
+              assert brand_file.is_file() and static_file.is_file(), f"Missing {name}"
+              assert brand_file.read_bytes() == static_file.read_bytes(), f"{name} mismatch between assets/brand and static"
+              assert 'data-geometry="caliber-v1"' in brand_file.read_text(encoding="utf-8"), f"{name} missing caliber-v1 marker"
+
+          manifest = json.loads(Path("assets/brand/caliber-duo-font-manifest.json").read_text(encoding="utf-8"))
+          expected = {
+              entry["woff2"]["file"]: (entry["woff2"]["bytes"], entry["woff2"]["sha256"])
+              for entry in manifest["fonts"]
+          }
+          duo_css = Path("src/main/resources/static/fonts/caliber-duo.css").read_text(encoding="utf-8")
+          duo_css_nc = re.sub(r"/\*.*?\*/", "", duo_css, flags=re.S)
+          refs = re.findall(r"url\('\./([^']+)'\)", duo_css_nc)
+          assert refs, "caliber-duo.css declares no font URLs"
+          for ref in refs:
+              p = Path("src/main/resources/static/fonts") / ref
+              assert p.is_file(), f"Missing font referenced by caliber-duo.css: {p}"
+              data = p.read_bytes()
+              sig, _flavor, length = struct.unpack(">4s4sI", data[:12])
+              assert sig == b"wOF2", f"{ref}: invalid WOFF2 signature {sig!r}"
+              assert len(data) == length, f"{ref}: truncated WOFF2 len={len(data)} hdr={length}"
+              exp_bytes, exp_sha = expected[ref]
+              assert len(data) == exp_bytes, f"{ref}: manifest byte mismatch"
+              assert hashlib.sha256(data).hexdigest() == exp_sha, f"{ref}: manifest sha256 mismatch"
+
+          styles_css = Path("src/main/resources/static/styles.css").read_text(encoding="utf-8")
+          assert "var(--caliber-font-display)" in styles_css, "styles.css missing --caliber-font-display"
+          assert "var(--caliber-font-text)" in styles_css, "styles.css missing --caliber-font-text"
+          print(f"Caliber Duo verified ({len(refs)} valid WOFF2 font(s), 2 mirrored lockup SVGs).")
           EOF
 
       - uses: actions/setup-java@v4
@@ -271,6 +319,18 @@ jobs:
           printf '%s\n' "$fav_svg_hdrs" | grep -qi 'content-type: image/svg+xml'
           fav_ico_hdrs="$(curl -fsSI http://127.0.0.1:18080/favicon.ico)"
           printf '%s\n' "$fav_ico_hdrs" | grep -qi 'content-type: image/svg+xml'
+          for asset in \
+            "/fonts/caliber-duo.css|text/css" \
+            "/fonts/CaliberDisplay-SemiBold.woff2|font/woff2" \
+            "/fonts/CaliberText-Medium.woff2|font/woff2" \
+            "/fonts/CaliberText-Regular.woff2|font/woff2" \
+            "/automatest-lockup-light.svg|image/svg+xml" \
+            "/automatest-lockup-dark.svg|image/svg+xml"; do
+            path="${asset%%|*}"
+            ctype="${asset##*|}"
+            test "$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:18080${path}")" -eq 200
+            curl -fsSI "http://127.0.0.1:18080${path}" | grep -qi "content-type: ${ctype}"
+          done
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/__benchmark/runtime.js)" -eq 404
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/orders)" -eq 404
           test "$(curl -sS -X POST -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/cart)" -eq 405

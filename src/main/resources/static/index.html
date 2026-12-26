@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>Automatest Demo Shop — Pure Selenium Testbed</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <link rel="stylesheet" href="/fonts/caliber-duo.css">
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
@@ -13,7 +14,10 @@
   <main id="login-view" data-testid="login-view" class="login-wrapper">
     <div class="login-card">
       <div class="brand-header">
-        <div class="brand-mark" aria-hidden="true">A</div>
+        <picture class="brand-lockup">
+          <source media="(prefers-color-scheme: dark)" srcset="/automatest-lockup-dark.svg">
+          <img src="/automatest-lockup-light.svg" alt="Automatest" width="962" height="240" data-geometry="caliber-v1">
+        </picture>
         <div>
           <span class="brand-pill">PURE SELENIUM WEBDRIVER TESTBED</span>
           <h1>Automatest Demo Shop</h1>
@@ -58,7 +62,7 @@
     <header class="top-navbar">
       <div class="nav-inner">
         <div class="nav-brand">
-          <span class="brand-mark small" aria-hidden="true">A</span>
+          <img class="nav-lockup" src="/automatest-lockup-dark.svg" alt="Automatest" width="962" height="240" data-geometry="caliber-v1">
           <div class="nav-brand-copy">
             <span class="nav-brand-title">Automatest Hardware Store</span>
             <span class="nav-brand-tag">Selenium WebDriver Practice Lab</span>
