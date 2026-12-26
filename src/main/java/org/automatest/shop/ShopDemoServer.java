@@ -31,6 +31,12 @@ public final class ShopDemoServer {
     private final byte[] stylesCssBytes;
     private final byte[] appJsBytes;
     private final byte[] faviconSvgBytes;
+    private final byte[] caliberDuoCssBytes;
+    private final byte[] caliberDisplaySemiBoldBytes;
+    private final byte[] caliberTextMediumBytes;
+    private final byte[] caliberTextRegularBytes;
+    private final byte[] lockupLightSvgBytes;
+    private final byte[] lockupDarkSvgBytes;
     private final byte[] runtimeJsBytes;
 
     public ShopDemoServer(int port) throws IOException {
@@ -43,6 +49,12 @@ public final class ShopDemoServer {
         this.stylesCssBytes = loadClasspathAsset("/static/styles.css");
         this.appJsBytes = loadClasspathAsset("/static/app.js");
         this.faviconSvgBytes = loadClasspathAsset("/static/favicon.svg");
+        this.caliberDuoCssBytes = loadClasspathAsset("/static/fonts/caliber-duo.css");
+        this.caliberDisplaySemiBoldBytes = loadClasspathAsset("/static/fonts/CaliberDisplay-SemiBold.woff2");
+        this.caliberTextMediumBytes = loadClasspathAsset("/static/fonts/CaliberText-Medium.woff2");
+        this.caliberTextRegularBytes = loadClasspathAsset("/static/fonts/CaliberText-Regular.woff2");
+        this.lockupLightSvgBytes = loadClasspathAsset("/static/automatest-lockup-light.svg");
+        this.lockupDarkSvgBytes = loadClasspathAsset("/static/automatest-lockup-dark.svg");
 
         if (config.isActive()) {
             this.runtimeJsBytes = BenchmarkRuntimeScript.generate(config);
@@ -194,6 +206,48 @@ public final class ShopDemoServer {
                         200,
                         "image/svg+xml; charset=utf-8",
                         faviconSvgBytes,
+                        method
+                );
+                case "/fonts/caliber-duo.css" -> sendBytes(
+                        exchange,
+                        200,
+                        "text/css; charset=utf-8",
+                        caliberDuoCssBytes,
+                        method
+                );
+                case "/fonts/CaliberDisplay-SemiBold.woff2" -> sendBytes(
+                        exchange,
+                        200,
+                        "font/woff2",
+                        caliberDisplaySemiBoldBytes,
+                        method
+                );
+                case "/fonts/CaliberText-Medium.woff2" -> sendBytes(
+                        exchange,
+                        200,
+                        "font/woff2",
+                        caliberTextMediumBytes,
+                        method
+                );
+                case "/fonts/CaliberText-Regular.woff2" -> sendBytes(
+                        exchange,
+                        200,
+                        "font/woff2",
+                        caliberTextRegularBytes,
+                        method
+                );
+                case "/automatest-lockup-light.svg" -> sendBytes(
+                        exchange,
+                        200,
+                        "image/svg+xml; charset=utf-8",
+                        lockupLightSvgBytes,
+                        method
+                );
+                case "/automatest-lockup-dark.svg" -> sendBytes(
+                        exchange,
+                        200,
+                        "image/svg+xml; charset=utf-8",
+                        lockupDarkSvgBytes,
                         method
                 );
                 default -> sendNotFound(exchange, method);

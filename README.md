@@ -1,6 +1,10 @@
 <div align="center">
   <a href="https://www.automatest.org/">
-    <img src="https://raw.githubusercontent.com/AutomatestHQ/.github/main/profile/assets/automatest-wordmark-clean.png" alt="Automa-test — Caliber Design System v2.0" width="380">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="./assets/brand/automatest-lockup-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="./assets/brand/automatest-lockup-light.svg">
+      <img alt="Automatest" src="./assets/brand/automatest-lockup-light.svg" width="481" height="120">
+    </picture>
   </a>
 </div>
 
@@ -93,7 +97,7 @@ GET /healthz
 
 ## Opt-In Benchmark Profiles (`v1.1.0+`)
 
-Benchmark profiles are **strictly OFF by default** so zero-flag student startup serves the unmodified classpath static assets (`index.html`, `app.js`, `styles.css`, and `favicon.svg`) with `/__benchmark/runtime.js` disabled (`404`). Released git tags **`v1.0.0`** (Course Repo B immutable pin) and **`v1.1.0`** (`AutomatestBench` immutable pin) remain permanently frozen and unmodified while `main` tracks the Caliber Design System v2.0 UI (with zero breaking DOM ID, `data-testid`, existing contract selector, slug, `localStorage`, copy, or existing route changes; adds `/favicon.svg`).
+Benchmark profiles are **strictly OFF by default** so zero-flag student startup serves the unmodified classpath static assets (`index.html`, `app.js`, `styles.css`, `favicon.svg`, `automatest-lockup-{light,dark}.svg`, and `/fonts/*`) with `/__benchmark/runtime.js` disabled (`404`). Released git tags **`v1.0.0`** (Course Repo B immutable pin) and **`v1.1.0`** (`AutomatestBench` immutable pin) remain permanently frozen and unmodified while `main` tracks the Caliber Design System v2.0 UI (with zero breaking DOM ID, `data-testid`, existing contract selector, slug, `localStorage`, copy, or existing route changes; adds `/favicon.svg`, `/automatest-lockup-{light,dark}.svg`, and `/fonts/*`).
 
 | CLI Flag | Env Var | JVM Property | Allowed Values | Default |
 | --- | --- | --- | --- | --- |
@@ -119,6 +123,18 @@ When active, order IDs use a deterministic Mulberry32 PRNG and timestamps use `2
 java -jar target/automatest-shop-demo.jar --benchmark-mutation-profile=D1 --benchmark-seed=42
 java -jar target/automatest-shop-demo.jar --benchmark-negative-oracle=D6 --benchmark-print-manifest
 ```
+
+---
+
+## Brand & Typography (`Caliber Duo` v1.0.0)
+
+Self-hosted verified subset synced from `AutomatestHQ/automatest-brain@7e3674ec` (`MIT OR OFL-1.1`, `0` third-party font CDN requests):
+
+- **Lockups:** `assets/brand/automatest-lockup-{light,dark}.svg` (mirrored to `src/main/resources/static/` for HTTP serving, `data-geometry="caliber-v1"`, `962.2x240`, Space-Separated Title Case `Automatest`).
+- **Fonts (`12,264 B` verified WOFF2 subset):** `CaliberDisplay-SemiBold.woff2` (`600`), `CaliberText-Medium.woff2` (`500`), `CaliberText-Regular.woff2` (`400`), `caliber-duo.css`, and `assets/brand/caliber-duo-font-manifest.json`.
+- **Pending Upstream (`Related to #6`, upstream `AutomatestHQ/automatest-brain#52`):**
+  - `CaliberDisplay-Bold.woff2` (`1L1TP2_GBbolctWyJ8m7n-CFrv9ADqkaK`) is truncated to `3503 B` (`sha256: 61f8be32360ab158285d273a5773b129aada0bdc92cb972f8ed1bafe78a798c0`, 1 byte short of WOFF2 header/manifest `3504 B` / `d3b3cecc85144a915fd491552df144804591939157b4354d8febcc92c3b3ce31`) and fails Brotli decompression; omitted along with its `@font-face` rule until a clean upload lands.
+  - `.ttf` masters absent from Drive: `CaliberDisplay-Bold.ttf`, `CaliberDisplay-SemiBold.ttf`, `CaliberText-Regular.ttf`.
 
 ---
 

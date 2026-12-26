@@ -140,6 +140,50 @@ class ShopDemoServerTest {
                 HttpResponse.BodyHandlers.ofString()
         );
         assertEquals(404, runtimeResp.statusCode());
+
+        Map<String, String> brandAssets = Map.of(
+                "/fonts/caliber-duo.css", "text/css; charset=utf-8",
+                "/fonts/CaliberDisplay-SemiBold.woff2", "font/woff2",
+                "/fonts/CaliberText-Medium.woff2", "font/woff2",
+                "/fonts/CaliberText-Regular.woff2", "font/woff2",
+                "/automatest-lockup-light.svg", "image/svg+xml; charset=utf-8",
+                "/automatest-lockup-dark.svg", "image/svg+xml; charset=utf-8"
+        );
+        for (Map.Entry<String, String> entry : brandAssets.entrySet()) {
+            HttpResponse<byte[]> resp = client.send(
+                    HttpRequest.newBuilder(URI.create(baseUrl + entry.getKey())).GET().build(),
+                    HttpResponse.BodyHandlers.ofByteArray()
+            );
+            assertEquals(200, resp.statusCode(), "Expected 200 for " + entry.getKey());
+            assertEquals(entry.getValue(), resp.headers().firstValue("Content-Type").orElse(""));
+            assertArrayEquals(loadClasspathBytes("/static" + entry.getKey()), resp.body());
+
+            HttpResponse<Void> headResp = client.send(
+                    HttpRequest.newBuilder(URI.create(baseUrl + entry.getKey()))
+                            .method("HEAD", HttpRequest.BodyPublishers.noBody())
+                            .build(),
+                    HttpResponse.BodyHandlers.discarding()
+            );
+            assertEquals(200, headResp.statusCode(), "Expected 200 HEAD for " + entry.getKey());
+            assertEquals(entry.getValue(), headResp.headers().firstValue("Content-Type").orElse(""));
+        }
+
+        // Every url('./...') declared in caliber-duo.css must resolve to a bundled font/woff2 route.
+        String duoCss = new String(loadClasspathBytes("/static/fonts/caliber-duo.css"),
+                java.nio.charset.StandardCharsets.UTF_8);
+        var urlMatcher = Pattern.compile("url\\('\\./([^']+)'\\)").matcher(duoCss);
+        int fontUrlCount = 0;
+        while (urlMatcher.find()) {
+            fontUrlCount++;
+            String fontPath = "/fonts/" + urlMatcher.group(1);
+            HttpResponse<byte[]> fontResp = client.send(
+                    HttpRequest.newBuilder(URI.create(baseUrl + fontPath)).GET().build(),
+                    HttpResponse.BodyHandlers.ofByteArray()
+            );
+            assertEquals(200, fontResp.statusCode(), "Missing font declared in caliber-duo.css: " + fontPath);
+            assertEquals("font/woff2", fontResp.headers().firstValue("Content-Type").orElse(""));
+        }
+        assertTrue(fontUrlCount >= 3, "Expected at least 3 Caliber Duo @font-face URLs");
     }
 
     @Test
@@ -154,8 +198,11 @@ class ShopDemoServerTest {
         assertTrue(html.contains("data-geometry=\"caliber-v1\""));
         assertTrue(html.contains("<meta name=\"color-scheme\" content=\"light dark\">"));
         assertTrue(html.contains("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">"));
+        assertTrue(html.contains("<link rel=\"stylesheet\" href=\"/fonts/caliber-duo.css\">"));
         assertTrue(html.contains("<link rel=\"stylesheet\" href=\"/styles.css\">"));
         assertTrue(html.contains("<script src=\"/app.js\"></script>"));
+        assertTrue(html.contains("/automatest-lockup-light.svg"));
+        assertTrue(html.contains("/automatest-lockup-dark.svg"));
         assertFalse(html.contains("data:image/svg+xml"));
         for (String marker : List.of(
                 "data-testid=\"login-view\"",
@@ -208,6 +255,8 @@ class ShopDemoServerTest {
         assertTrue(cssResp.body().contains("#0F172A"));
         assertTrue(cssResp.body().contains("#005596"));
         assertTrue(cssResp.body().contains("#C4162A"));
+        assertTrue(cssResp.body().contains("var(--caliber-font-display)"));
+        assertTrue(cssResp.body().contains("var(--caliber-font-text)"));
         assertTrue(cssResp.body().contains(".cart-item"));
         assertTrue(cssResp.body().contains(".order-row"));
         assertTrue(cssResp.body().contains(".order-row-id"));
