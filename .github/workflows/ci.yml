@@ -340,10 +340,27 @@ jobs:
                       q, j = ch, i + 1
                       while j < n and css[j] != q:
                           assert css[j] != "\\", "Unexpected CSS escape in caliber-duo.css"
+                          assert css[j] not in ("\n", "\r", "\f"), "Unescaped newline in CSS string in caliber-duo.css"
                           j += 1
                       assert j < n, "Unclosed CSS string in caliber-duo.css"
                       out.append(css[i:j + 1])
                       i = j + 1
+                  elif css[i:i + 4].lower() == "url(" and (i == 0 or not (css[i - 1].isalnum() or css[i - 1] in "_-" or ord(css[i - 1]) >= 0x80)):
+                      k = i + 4
+                      while k < n and css[k] in css_ws:
+                          k += 1
+                      if k < n and css[k] not in ("'", '"'):
+                          j = k
+                          while j < n and css[j] != ")":
+                              assert css[j] not in ("\\", "'", '"', "(", "\n", "\r", "\f"), "Disallowed character in unquoted CSS url()"
+                              assert css[j:j + 2] not in ("/*", "*/"), "Disallowed comment token in unquoted CSS url()"
+                              j += 1
+                          assert j < n, "Unclosed url() in caliber-duo.css"
+                          out.append(css[i:j + 1])
+                          i = j + 1
+                      else:
+                          out.append(css[i:k])
+                          i = k
                   elif css[i:i + 2] == "/*":
                       end = css.find("*/", i + 2)
                       assert end != -1, "Unclosed or stray CSS comment in caliber-duo.css"
@@ -368,6 +385,7 @@ jobs:
                       if ch in ("'", '"'):
                           q, j = ch, i + 1
                           while j < len(css) and css[j] != q:
+                              assert css[j] not in ("\n", "\r", "\f"), "Unescaped newline in CSS string in @font-face"
                               j += 1
                           assert j < len(css), "Unclosed CSS string in @font-face"
                           i = j + 1
