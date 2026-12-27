@@ -47,9 +47,14 @@ _RULE_LIST_AT_RULES = frozenset(
         "container",
         "layer",
         "document",
-        "keyframes",
-        "-webkit-keyframes",
     }
+)
+_KEYFRAMES_AT_RULES = frozenset({"keyframes", "-webkit-keyframes"})
+_MATCHING_SELECTOR_FUNCS = frozenset(
+    {"is", "where", "matches", "-webkit-any", "-moz-any"}
+)
+_CSS_WIDE_FONT_KEYWORDS = frozenset(
+    {"initial", "inherit", "unset", "revert", "revert-layer", "default"}
 )
 REQUIRED_STYLES_CONTRACT_CLASSES = (
     "cart-item",
@@ -662,8 +667,16 @@ def _validate_font_stack(prop_name: str, expected_primary: str, val_tokens: Sequ
     for seg in segments[1:]:
         if not seg:
             raise CssSyntaxError(f"Empty fallback entry in :root {prop_name}")
-        is_single_string = len(seg) == 1 and isinstance(seg[0], Token) and seg[0].kind == "STRING"
+        is_single_string = (
+            len(seg) == 1
+            and isinstance(seg[0], Token)
+            and seg[0].kind == "STRING"
+            and seg[0].value != ""
+        )
         is_ident_seq = all(isinstance(t, Token) and t.kind == "IDENT" for t in seg)
+        if is_ident_seq and len(seg) == 1 and isinstance(seg[0], Token):
+            if _ascii_lower(seg[0].value) in _CSS_WIDE_FONT_KEYWORDS:
+                raise CssSyntaxError(f"Disallowed CSS-wide keyword {seg[0].value!r} in :root {prop_name}")
         if not (is_single_string or is_ident_seq):
             raise CssSyntaxError(f"Invalid fallback family in :root {prop_name}")
 
@@ -978,14 +991,50 @@ def _prelude_has_dark_media(values: Sequence[ComponentValue]) -> bool:
     return False
 
 
-def _contains_hash_color(values: Sequence[ComponentValue], hex6_lower: str) -> bool:
+def _parse_rgb_channel(tok: ComponentValue) -> int | None:
+    if not isinstance(tok, Token):
+        return None
+    if tok.kind == "PERCENTAGE":
+        val = float(tok.value) * 2.55
+    elif tok.kind == "NUMBER":
+        val = float(tok.value)
+    else:
+        return None
+    return max(0, min(255, round(val)))
+
+
+def _contains_forbidden_color(
+    values: Sequence[ComponentValue],
+    hex6_lower: str,
+    rgb_triple: tuple[int, int, int],
+) -> bool:
     for item in values:
         if isinstance(item, Token) and item.kind == "HASH":
             hv = _ascii_lower(item.value)
             if hv == hex6_lower or (len(hv) == 8 and hv.startswith(hex6_lower)):
                 return True
-        elif isinstance(item, (SimpleBlock, FunctionBlock)):
-            if _contains_hash_color(item.values, hex6_lower):
+        elif isinstance(item, FunctionBlock):
+            if _ascii_lower(item.name) in ("rgb", "rgba"):
+                args = [
+                    v
+                    for v in _strip_ws(item.values)
+                    if not (
+                        isinstance(v, Token)
+                        and (v.kind == "COMMA" or (v.kind == "DELIM" and v.value == "/"))
+                    )
+                ]
+                if len(args) >= 3:
+                    triple = (
+                        _parse_rgb_channel(args[0]),
+                        _parse_rgb_channel(args[1]),
+                        _parse_rgb_channel(args[2]),
+                    )
+                    if triple == rgb_triple:
+                        return True
+            if _contains_forbidden_color(item.values, hex6_lower, rgb_triple):
+                return True
+        elif isinstance(item, SimpleBlock):
+            if _contains_forbidden_color(item.values, hex6_lower, rgb_triple):
                 return True
     return False
 
@@ -1043,6 +1092,27 @@ def _selector_subject(selector: Sequence[ComponentValue]) -> list[ComponentValue
     return trimmed[last_sep + 1 :]
 
 
+def _subject_targets_product_card(
+    selector: Sequence[ComponentValue],
+    *,
+    in_product_card: bool,
+) -> bool:
+    subj = _selector_subject(selector)
+    if "product-card" in _selector_classes(subj):
+        return True
+    if in_product_card and any(
+        isinstance(t, Token) and t.kind == "DELIM" and t.value == "&"
+        for t in subj
+    ):
+        return True
+    for item in subj:
+        if isinstance(item, FunctionBlock) and _ascii_lower(item.name) in _MATCHING_SELECTOR_FUNCS:
+            for inner_sel in _split_selector_list(item.values):
+                if _subject_targets_product_card(inner_sel, in_product_card=in_product_card):
+                    return True
+    return False
+
+
 def _is_380px(val_tokens: Sequence[ComponentValue]) -> bool:
     items = _strip_ws(val_tokens)
     return (
@@ -1059,6 +1129,12 @@ def verify_styles_css_tokens(styles_css: str) -> set[str]:
     rules = parse_stylesheet(styles_css)
     var_refs: set[str] = set()
 
+    def _check_decls(decls: Sequence[tuple[str, list[ComponentValue]]]) -> None:
+        for prop_name, val_tokens in decls:
+            if prop_name in REQUIRED_ROOT_FONT_VARS:
+                raise CssSyntaxError(f"styles.css must not shadow {prop_name}")
+            _collect_var_refs(val_tokens, var_refs)
+
     def _walk(rule_list: Sequence[Rule], *, in_style_rule: bool) -> None:
         for rule in rule_list:
             if isinstance(rule, AtRule):
@@ -1071,21 +1147,21 @@ def verify_styles_css_tokens(styles_css: str) -> set[str]:
                             )
                 if rule.block is None:
                     continue
+                if at_name in _KEYFRAMES_AT_RULES:
+                    for stop in _parse_rule_list(rule.block.values):
+                        if stop.block is not None:
+                            stop_decls, _ = _parse_decl_and_nested_rules(stop.block, f"@{rule.name}")
+                            _check_decls(stop_decls)
+                    continue
                 if not in_style_rule and at_name in _RULE_LIST_AT_RULES:
                     _walk(_parse_rule_list(rule.block.values), in_style_rule=False)
                 else:
                     decls, nested = _parse_decl_and_nested_rules(rule.block, f"@{rule.name}")
-                    for prop_name, val_tokens in decls:
-                        if prop_name in REQUIRED_ROOT_FONT_VARS:
-                            raise CssSyntaxError(f"styles.css must not shadow {prop_name}")
-                        _collect_var_refs(val_tokens, var_refs)
+                    _check_decls(decls)
                     _walk(nested, in_style_rule=in_style_rule)
             else:
                 decls, nested = _parse_decl_and_nested_rules(rule.block, "style rule")
-                for prop_name, val_tokens in decls:
-                    if prop_name in REQUIRED_ROOT_FONT_VARS:
-                        raise CssSyntaxError(f"styles.css must not shadow {prop_name}")
-                    _collect_var_refs(val_tokens, var_refs)
+                _check_decls(decls)
                 _walk(nested, in_style_rule=True)
 
     _walk(rules, in_style_rule=False)
@@ -1111,54 +1187,59 @@ def verify_styles_css_dark_mode(styles_css: str) -> list[str]:
         nonlocal dark_accent_override, dark_hex_violation_seen
         for prop_name, val_tokens in decls:
             _collect_var_refs(val_tokens, var_refs)
-            if in_dark and _contains_hash_color(val_tokens, "00335c") and not dark_hex_violation_seen:
+            has_forbidden_navy = _contains_forbidden_color(val_tokens, "00335c", (0, 51, 92))
+            if in_dark and has_forbidden_navy and not dark_hex_violation_seen:
                 dark_hex_violation_seen = True
                 violations.append("styles.css: forbidden #00335C inside dark-mode block")
-            if (
-                in_exact_dark_root
-                and prop_name == "--accent-hover"
-                and not _contains_hash_color(val_tokens, "00335c")
-            ):
+            if in_exact_dark_root and prop_name == "--accent-hover" and not has_forbidden_navy:
                 dark_accent_override = True
 
     def _walk(
         rule_list: Sequence[Rule],
         *,
+        is_top_level: bool,
         in_style_rule: bool,
         in_dark: bool,
         in_exact_dark: bool,
-        in_root: bool,
+        in_top_level_root: bool,
     ) -> None:
         for rule in rule_list:
             if isinstance(rule, AtRule):
                 at_name = _ascii_lower(rule.name)
                 if rule.block is None:
                     continue
+                if at_name in _KEYFRAMES_AT_RULES:
+                    for stop in _parse_rule_list(rule.block.values):
+                        if stop.block is not None:
+                            stop_decls, _ = _parse_decl_and_nested_rules(stop.block, f"@{rule.name}")
+                            _check_decls(stop_decls, in_dark=in_dark, in_exact_dark_root=False)
+                    continue
                 is_dark_at = at_name == "media" and _prelude_has_dark_media(rule.prelude)
                 is_exact_dark_at = _is_exact_dark_media(rule)
                 next_dark = in_dark or is_dark_at
-                next_exact_dark = in_exact_dark or (not in_style_rule and is_exact_dark_at)
                 if not in_style_rule and at_name in _RULE_LIST_AT_RULES:
                     _walk(
                         _parse_rule_list(rule.block.values),
+                        is_top_level=False,
                         in_style_rule=False,
                         in_dark=next_dark,
-                        in_exact_dark=next_exact_dark,
-                        in_root=False,
+                        in_exact_dark=is_top_level and is_exact_dark_at,
+                        in_top_level_root=False,
                     )
                 else:
                     decls, nested = _parse_decl_and_nested_rules(rule.block, f"@{rule.name}")
                     _check_decls(
                         decls,
                         in_dark=next_dark,
-                        in_exact_dark_root=in_root and (in_exact_dark or is_exact_dark_at),
+                        in_exact_dark_root=in_top_level_root and is_exact_dark_at,
                     )
                     _walk(
                         nested,
+                        is_top_level=False,
                         in_style_rule=in_style_rule,
                         in_dark=next_dark,
-                        in_exact_dark=in_exact_dark or is_exact_dark_at,
-                        in_root=in_root,
+                        in_exact_dark=False,
+                        in_top_level_root=False,
                     )
             else:
                 is_root = _is_root_selector(rule.prelude)
@@ -1170,13 +1251,21 @@ def verify_styles_css_dark_mode(styles_css: str) -> list[str]:
                 )
                 _walk(
                     nested,
+                    is_top_level=False,
                     in_style_rule=True,
                     in_dark=in_dark,
-                    in_exact_dark=in_exact_dark,
-                    in_root=is_root,
+                    in_exact_dark=False,
+                    in_top_level_root=is_top_level and is_root,
                 )
 
-    _walk(rules, in_style_rule=False, in_dark=False, in_exact_dark=False, in_root=False)
+    _walk(
+        rules,
+        is_top_level=True,
+        in_style_rule=False,
+        in_dark=False,
+        in_exact_dark=False,
+        in_top_level_root=False,
+    )
     if "--accent-hover" in var_refs and not dark_accent_override:
         violations.append("styles.css: dark-mode must override --accent-hover away from #00335C")
     return violations
@@ -1196,12 +1285,13 @@ def verify_styles_css_contract(styles_css: str) -> None:
     ) -> None:
         nonlocal has_product_card_min_height
         for prop_name, val_tokens in decls:
-            if _ascii_lower(prop_name) == "min-height":
+            prop_lower = _ascii_lower(prop_name)
+            if prop_lower in ("min-height", "min-block-size"):
                 if not _is_380px(val_tokens):
                     raise AssertionError(
-                        f"Unexpected .product-card min-height override: {val_tokens!r}"
+                        f"Unexpected .product-card {prop_lower} override: {val_tokens!r}"
                     )
-                if allow_base_satisfaction:
+                if prop_lower == "min-height" and allow_base_satisfaction:
                     has_product_card_min_height = True
 
     def _walk(
@@ -1215,13 +1305,20 @@ def verify_styles_css_contract(styles_css: str) -> None:
         for rule in rule_list:
             if isinstance(rule, AtRule):
                 at_name = _ascii_lower(rule.name)
-                if _is_exact_dark_media(rule):
-                    has_dark_media = True
                 if rule.block is None:
                     continue
+                if at_name in _KEYFRAMES_AT_RULES:
+                    # Validate syntax of keyframe blocks without registering selectors or contracts.
+                    for stop in _parse_rule_list(rule.block.values):
+                        if stop.block is not None:
+                            _parse_decl_and_nested_rules(stop.block, f"@{rule.name}")
+                    continue
                 if not in_style_rule and at_name in _RULE_LIST_AT_RULES:
+                    nested_rules = _parse_rule_list(rule.block.values)
+                    if is_top_level and _is_exact_dark_media(rule) and nested_rules:
+                        has_dark_media = True
                     _walk(
-                        _parse_rule_list(rule.block.values),
+                        nested_rules,
                         is_top_level=False,
                         in_style_rule=False,
                         in_product_card=False,
@@ -1242,14 +1339,7 @@ def verify_styles_css_contract(styles_css: str) -> None:
                     found_classes.update(_selector_classes(sel))
                 exact_card = any(_is_exact_class_selector(sel, "product-card") for sel in sels)
                 targets_card = any(
-                    "product-card" in _selector_classes(_selector_subject(sel))
-                    or (
-                        in_product_card
-                        and any(
-                            isinstance(t, Token) and t.kind == "DELIM" and t.value == "&"
-                            for t in _selector_subject(sel)
-                        )
-                    )
+                    _subject_targets_product_card(sel, in_product_card=in_product_card)
                     for sel in sels
                 )
                 decls, nested = _parse_decl_and_nested_rules(rule.block, "style rule")

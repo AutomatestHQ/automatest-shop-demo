@@ -364,6 +364,18 @@ class CaliberDuoCssNegativeTests(unittest.TestCase):
                 "'Caliber Display', 'Roboto Slab'",
                 "'Caliber Display', sans-serif 'a'",
             ),
+            "root_empty_string_fallback": LIVE_DUO_CSS.replace(
+                "'Caliber Display', 'Roboto Slab'",
+                "'Caliber Display', ''",
+            ),
+            "root_css_wide_initial_fallback": LIVE_DUO_CSS.replace(
+                "'Caliber Display', 'Roboto Slab'",
+                "'Caliber Display', initial",
+            ),
+            "root_css_wide_revert_layer_fallback": LIVE_DUO_CSS.replace(
+                "'Caliber Display', 'Roboto Slab'",
+                "'Caliber Display', REVERT-LAYER",
+            ),
             "root_duplicate_display_override": (
                 LIVE_DUO_CSS + "\n:root { --caliber-font-display: 'Evil', sans-serif; }\n"
             ),
@@ -553,6 +565,42 @@ class StylesCssDarkModeAndContractTests(unittest.TestCase):
             "nested_dark_00335c": (
                 ".x { @media (prefers-color-scheme: dark) { color: #00335C; } }\n"
             ),
+            "rgb_00335c_in_dark_accent": (
+                ":root { --accent-hover: #00335C; }\n"
+                "@media (prefers-color-scheme: dark) { :root { --accent-hover: rgb(0, 51, 92); } }\n"
+                ".btn:hover { background: var(--accent-hover); }\n"
+            ),
+            "rgba_00335c_in_dark": (
+                "@media (prefers-color-scheme: dark) { .x { color: rgba(0, 51, 92, 0.9); } }\n"
+            ),
+            "rgb_percent_00335c_in_dark": (
+                "@media (prefers-color-scheme: dark) { .x { color: rgb(0% 20% 36.08% / 1); } }\n"
+            ),
+            "conditional_supports_dark_override": (
+                ":root { --accent-hover: #00335C; }\n"
+                "@media (prefers-color-scheme: dark) { @supports (display: nope) { :root { --accent-hover: #005596; } } }\n"
+                ".btn:hover { background: var(--accent-hover); }\n"
+            ),
+            "layered_dark_override": (
+                ":root { --accent-hover: #00335C; }\n"
+                "@media (prefers-color-scheme: dark) { @layer low { :root { --accent-hover: #005596; } } }\n"
+                ".btn:hover { background: var(--accent-hover); }\n"
+            ),
+            "keyframes_dark_override": (
+                ":root { --accent-hover: #00335C; }\n"
+                "@media (prefers-color-scheme: dark) { @keyframes unused { :root { --accent-hover: #005596; } } }\n"
+                ".btn:hover { background: var(--accent-hover); }\n"
+            ),
+            "nested_media_not_all_in_dark_root": (
+                ":root { --accent-hover: #00335C; }\n"
+                "@media (prefers-color-scheme: dark) { :root { @media not all { --accent-hover: #005596; } } }\n"
+                ".btn:hover { background: var(--accent-hover); }\n"
+            ),
+            "outer_media_not_all_wrapping_dark": (
+                ":root { --accent-hover: #00335C; }\n"
+                "@media not all { @media (prefers-color-scheme: dark) { :root { --accent-hover: #005596; } } }\n"
+                ".btn:hover { background: var(--accent-hover); }\n"
+            ),
         }
         for label, css in cases.items():
             with self.subTest(case=label):
@@ -579,8 +627,39 @@ class StylesCssDarkModeAndContractTests(unittest.TestCase):
                 ".product-card { min-height: 380px; }",
                 ".product-card { min-height: 380px; &:hover { min-height: 240px; } }",
             ),
+            "is_wrapper_override_min_height": base + ":is(.product-card) { min-height: 200px; }\n",
+            "where_wrapper_override_min_height": base + ":where(.product-card) { min-height: 200px !important; }\n",
+            "nested_is_amp_override": base.replace(
+                ".product-card { min-height: 380px; }",
+                ".product-card { min-height: 380px; :is(&) { min-height: 200px; } }",
+            ),
+            "nested_where_amp_override": base.replace(
+                ".product-card { min-height: 380px; }",
+                ".product-card { min-height: 380px; :where(&) { min-height: 200px !important; } }",
+            ),
+            "min_block_size_override": base.replace(
+                ".product-card { min-height: 380px; }",
+                ".product-card { min-height: 380px; min-block-size: 200px; }",
+            ),
             "missing_dark_media": base.replace("@media (prefers-color-scheme: dark)", "@media (max-width: 520px)"),
+            "empty_dark_media": base.replace(
+                "@media (prefers-color-scheme: dark) { :root { --bg: #0F172A; } }",
+                "@media (prefers-color-scheme: dark) {}",
+            ),
+            "unreachable_nested_dark_media": base.replace(
+                "@media (prefers-color-scheme: dark) { :root { --bg: #0F172A; } }",
+                "@media not all { @media (prefers-color-scheme: dark) { :root { --bg: #0F172A; } } }",
+            ),
+            "style_nested_dark_media_only": base.replace(
+                "@media (prefers-color-scheme: dark) { :root { --bg: #0F172A; } }",
+                ".unused { @media (prefers-color-scheme: dark) { color: red; } }",
+            ),
             "kelvin_dark_media_rejected": base.replace("prefers-color-scheme: dark", "prefers-color-scheme: dar\u212a"),
+            "keyframes_fake_selectors": (
+                "@media (prefers-color-scheme: dark) { :root { --bg: #0F172A; } }\n"
+                ".product-card { min-height: 380px; }\n"
+                "@keyframes fake { .cart-item, .order-row, .order-row-id, .order-row-status, .order-row-total { display: flex; } }\n"
+            ),
             "missing_cart_item_prefix_only": base.replace(".cart-item,", ".cart-item-info,"),
             "missing_order_row_total": base.replace(", .order-row-total", ""),
         }
@@ -685,7 +764,9 @@ class FullRepoVerificationTests(unittest.TestCase):
             ("styles_css", "src/main/resources/static/styles.css"),
             ("manifest_json", "assets/brand/caliber-duo-font-manifest.json"),
             ("static_fonts_dir", "src/main/resources/static/fonts"),
+            ("brand_fonts_dir", "assets/brand/fonts"),
             ("brand_ancestor_dir", "assets/brand"),
+            ("lockup_svg", "assets/brand/automatest-lockup-light.svg"),
             ("woff2_font_file", "src/main/resources/static/fonts/CaliberDisplay-Bold.woff2"),
         )
         for label, rel_target in symlink_targets:
