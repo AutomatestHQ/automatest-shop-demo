@@ -143,6 +143,7 @@ class ShopDemoServerTest {
 
         Map<String, String> brandAssets = Map.of(
                 "/fonts/caliber-duo.css", "text/css; charset=utf-8",
+                "/fonts/CaliberDisplay-Bold.woff2", "font/woff2",
                 "/fonts/CaliberDisplay-SemiBold.woff2", "font/woff2",
                 "/fonts/CaliberText-Medium.woff2", "font/woff2",
                 "/fonts/CaliberText-Regular.woff2", "font/woff2",
@@ -183,7 +184,7 @@ class ShopDemoServerTest {
             assertEquals(200, fontResp.statusCode(), "Missing font declared in caliber-duo.css: " + fontPath);
             assertEquals("font/woff2", fontResp.headers().firstValue("Content-Type").orElse(""));
         }
-        assertTrue(fontUrlCount >= 3, "Expected at least 3 Caliber Duo @font-face URLs");
+        assertEquals(4, fontUrlCount, "Expected all 4 Caliber Duo @font-face URLs");
     }
 
     @Test
