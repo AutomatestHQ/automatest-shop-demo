@@ -229,27 +229,43 @@ jobs:
           import hashlib, json, re, struct
           from pathlib import Path
 
+          def assert_no_symlink_ancestors(path):
+              cur = path
+              while cur != cur.parent:
+                  assert not cur.is_symlink(), f"Unexpected symlink in path: {cur}"
+                  cur = cur.parent
+
+          def no_dup_keys(pairs):
+              obj = {}
+              for k, v in pairs:
+                  if k in obj:
+                      raise AssertionError(f"Duplicate JSON key in manifest: {k!r}")
+                  obj[k] = v
+              return obj
+
           for name in ("automatest-lockup-light.svg", "automatest-lockup-dark.svg"):
               brand_file = Path("assets/brand") / name
               static_file = Path("src/main/resources/static") / name
-              assert brand_file.is_file() and static_file.is_file(), f"Missing {name}"
+              for fp in (brand_file, static_file):
+                  assert_no_symlink_ancestors(fp)
+                  assert fp.is_file(), f"Missing {fp}"
               assert brand_file.read_bytes() == static_file.read_bytes(), f"{name} mismatch between assets/brand and static"
               assert 'data-geometry="caliber-v1"' in brand_file.read_text(encoding="utf-8"), f"{name} missing caliber-v1 marker"
 
-          manifest = json.loads(Path("assets/brand/caliber-duo-font-manifest.json").read_text(encoding="utf-8"))
+          manifest_path = Path("assets/brand/caliber-duo-font-manifest.json")
+          assert_no_symlink_ancestors(manifest_path)
+          assert manifest_path.is_file(), f"Missing {manifest_path}"
+          manifest = json.loads(manifest_path.read_text(encoding="utf-8"), object_pairs_hook=no_dup_keys)
+          assert isinstance(manifest, dict), "manifest root must be a JSON object"
           assert "pendingUpstream" not in manifest, "Unexpected pendingUpstream after full Caliber Duo v1.0.0 sync"
-          canonical_woff2 = {
-              "CaliberDisplay-Bold.woff2",
-              "CaliberDisplay-SemiBold.woff2",
-              "CaliberText-Medium.woff2",
-              "CaliberText-Regular.woff2",
+          canonical_fonts = {
+              ("Caliber Display", "Bold", 700): ("CaliberDisplay-Bold.woff2", "CaliberDisplay-Bold.ttf"),
+              ("Caliber Display", "SemiBold", 600): ("CaliberDisplay-SemiBold.woff2", "CaliberDisplay-SemiBold.ttf"),
+              ("Caliber Text", "Medium", 500): ("CaliberText-Medium.woff2", "CaliberText-Medium.ttf"),
+              ("Caliber Text", "Regular", 400): ("CaliberText-Regular.woff2", "CaliberText-Regular.ttf"),
           }
-          canonical_ttfs = {
-              "CaliberDisplay-Bold.ttf",
-              "CaliberDisplay-SemiBold.ttf",
-              "CaliberText-Medium.ttf",
-              "CaliberText-Regular.ttf",
-          }
+          canonical_woff2 = {w for w, _ in canonical_fonts.values()}
+          canonical_ttfs = {t for _, t in canonical_fonts.values()}
 
           def assert_unique_names(names, label):
               assert all(isinstance(n, str) and n for n in names), f"Invalid {label} font filename(s): {names}"
@@ -266,7 +282,8 @@ jobs:
               assert not cf_dups, f"Case-colliding {label} font filename(s) in manifest: {cf_dups}"
 
           def assert_exact_dir(directory, expected_names):
-              assert directory.is_dir() and not directory.is_symlink(), f"Invalid font directory: {directory}"
+              assert_no_symlink_ancestors(directory)
+              assert directory.is_dir(), f"Invalid font directory: {directory}"
               entries = list(directory.iterdir())
               for entry in entries:
                   assert not entry.is_symlink() and entry.is_file(), f"Unexpected symlink or non-file in {directory}: {entry}"
@@ -275,31 +292,73 @@ jobs:
 
           fonts = manifest["fonts"]
           assert isinstance(fonts, list), "manifest['fonts'] must be a list"
-          woff2_files = [entry["woff2"]["file"] for entry in fonts]
-          ttf_files = [entry["ttf"]["file"] for entry in fonts]
+          assert all(isinstance(e, dict) and isinstance(e.get("woff2"), dict) and isinstance(e.get("ttf"), dict) for e in fonts), "Invalid font entry structure"
+          woff2_files = [entry["woff2"].get("file") for entry in fonts]
+          ttf_files = [entry["ttf"].get("file") for entry in fonts]
           assert_unique_names(woff2_files, "WOFF2")
           assert_unique_names(ttf_files, "TTF")
-          assert len(woff2_files) == 4 and len(ttf_files) == 4, (len(woff2_files), len(ttf_files))
+          assert len(fonts) == len(canonical_fonts), len(fonts)
           assert set(woff2_files) == canonical_woff2, f"Unexpected WOFF2 set: {sorted(set(woff2_files))} != {sorted(canonical_woff2)}"
           assert set(ttf_files) == canonical_ttfs, f"Unexpected TTF set: {sorted(set(ttf_files))} != {sorted(canonical_ttfs)}"
-          expected = {
-              entry["woff2"]["file"]: (entry["woff2"]["bytes"], entry["woff2"]["sha256"])
-              for entry in fonts
-          }
-          expected_ttfs = {
-              entry["ttf"]["file"]: (entry["ttf"]["bytes"], entry["ttf"]["sha256"])
-              for entry in fonts
-          }
+          expected = {}
+          expected_ttfs = {}
+          expected_meta = {}
+          for entry in fonts:
+              wfile, tfile = entry["woff2"]["file"], entry["ttf"]["file"]
+              assert Path(wfile).stem == Path(tfile).stem, f"WOFF2/TTF stem mismatch: {wfile!r} vs {tfile!r}"
+              family, style, weight = entry.get("family"), entry.get("style"), entry.get("weight")
+              assert isinstance(family, str) and isinstance(style, str) and type(weight) is int, f"Invalid metadata for {wfile!r}: {(family, style, weight)!r}"
+              key = (family, style, weight)
+              assert key in canonical_fonts, f"Unexpected font metadata for {wfile!r}: {key!r}"
+              assert canonical_fonts[key] == (wfile, tfile), f"Font metadata/file mismatch for {key!r}: {(wfile, tfile)!r} != {canonical_fonts[key]!r}"
+              expected[wfile] = (entry["woff2"]["bytes"], entry["woff2"]["sha256"])
+              expected_ttfs[tfile] = (entry["ttf"]["bytes"], entry["ttf"]["sha256"])
+              expected_meta[wfile] = (family, weight)
+
           assert_exact_dir(Path("src/main/resources/static/fonts"), canonical_woff2 | {"caliber-duo.css"})
           assert_exact_dir(Path("assets/brand/fonts"), canonical_ttfs)
           duo_css = Path("src/main/resources/static/fonts/caliber-duo.css").read_text(encoding="utf-8")
           duo_css_nc = re.sub(r"/\*.*?\*/", "", duo_css, flags=re.S)
-          refs = re.findall(r"url\('\./([^']+)'\)", duo_css_nc)
+          assert "/*" not in duo_css_nc and "*/" not in duo_css_nc, "Unclosed or stray CSS comment in caliber-duo.css"
+          assert "\\" not in duo_css_nc, "Unexpected CSS escape in caliber-duo.css"
+          url_open_pat = re.compile(r"(?<![A-Za-z0-9_-])url\s*\(", re.IGNORECASE)
+          url_pat = re.compile(r"(?<![A-Za-z0-9_-])url\s*\(([^)]*)\)", re.IGNORECASE)
+
+          def parse_css_url(raw):
+              m = re.fullmatch(r"""(?:\./([A-Za-z0-9._-]+)|'\./([A-Za-z0-9._-]+)'|"\./([A-Za-z0-9._-]+)")""", raw.strip())
+              assert m, f"Disallowed CSS url({raw!r}) in caliber-duo.css"
+              return next(g for g in m.groups() if g is not None)
+
+          raw_urls = url_pat.findall(duo_css_nc)
+          assert len(raw_urls) == len(url_open_pat.findall(duo_css_nc)), "Malformed url( in caliber-duo.css"
+          refs = [parse_css_url(raw) for raw in raw_urls]
           assert sorted(refs) == sorted(expected), f"caliber-duo.css refs {sorted(refs)} != {sorted(expected)}"
+
+          ff_headers = re.findall(r"@font-face(?![A-Za-z0-9_-])", duo_css_nc, re.IGNORECASE)
+          ff_blocks = re.findall(r"@font-face\s*\{([^}]*)\}", duo_css_nc, re.IGNORECASE | re.S)
+          assert len(ff_headers) == len(ff_blocks) == len(expected), f"Expected {len(expected)} @font-face blocks, found headers={len(ff_headers)} blocks={len(ff_blocks)}"
+          ff_seen = set()
+          for block in ff_blocks:
+              bu = url_pat.findall(block)
+              assert len(bu) == 1, f"Expected single url() in @font-face block: {block!r}"
+              ref = parse_css_url(bu[0])
+              assert ref in expected and ref not in ff_seen, f"Unexpected or duplicate @font-face url: {ref!r}"
+              fam_m = re.findall(r"(?<![A-Za-z0-9_-])font-family\s*:\s*([^;]+)", block, re.IGNORECASE)
+              wt_m = re.findall(r"(?<![A-Za-z0-9_-])font-weight\s*:\s*([^;]+)", block, re.IGNORECASE)
+              st_m = re.findall(r"(?<![A-Za-z0-9_-])font-style\s*:\s*([^;]+)", block, re.IGNORECASE)
+              assert len(fam_m) == 1 and len(wt_m) == 1 and len(st_m) == 1, f"Expected single family/weight/style in @font-face for {ref}"
+              exp_fam, exp_wt = expected_meta[ref]
+              assert fam_m[0].strip() in (f"'{exp_fam}'", f'"{exp_fam}"'), f"{ref}: font-family {fam_m[0].strip()!r} != {exp_fam!r}"
+              assert wt_m[0].strip() == str(exp_wt), f"{ref}: font-weight {wt_m[0].strip()!r} != {exp_wt}"
+              assert st_m[0].strip().lower() == "normal", f"{ref}: font-style {st_m[0].strip()!r} != 'normal'"
+              ff_seen.add(ref)
+          assert ff_seen == set(expected), f"@font-face refs {sorted(ff_seen)} != {sorted(expected)}"
+
           for ref in refs:
               p = Path("src/main/resources/static/fonts") / ref
               assert p.is_file(), f"Missing font referenced by caliber-duo.css: {p}"
               data = p.read_bytes()
+              assert len(data) >= 12, f"{ref}: truncated WOFF2 header len={len(data)}"
               sig, _flavor, length = struct.unpack(">4s4sI", data[:12])
               assert sig == b"wOF2", f"{ref}: invalid WOFF2 signature {sig!r}"
               assert len(data) == length, f"{ref}: truncated WOFF2 len={len(data)} hdr={length}"
@@ -314,7 +373,10 @@ jobs:
               assert len(tdata) == exp_bytes, f"{tname}: manifest byte mismatch"
               assert hashlib.sha256(tdata).hexdigest() == exp_sha, f"{tname}: manifest sha256 mismatch"
 
-          styles_css = Path("src/main/resources/static/styles.css").read_text(encoding="utf-8")
+          styles_path = Path("src/main/resources/static/styles.css")
+          assert_no_symlink_ancestors(styles_path)
+          assert styles_path.is_file(), f"Missing {styles_path}"
+          styles_css = styles_path.read_text(encoding="utf-8")
           assert "var(--caliber-font-display)" in styles_css, "styles.css missing --caliber-font-display"
           assert "var(--caliber-font-text)" in styles_css, "styles.css missing --caliber-font-text"
           print(f"Caliber Duo verified ({len(refs)} valid WOFF2 font(s), {len(expected_ttfs)} TTF master(s), 2 mirrored lockup SVGs).")
