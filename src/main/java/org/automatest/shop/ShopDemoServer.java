@@ -32,6 +32,7 @@ public final class ShopDemoServer {
     private final byte[] appJsBytes;
     private final byte[] faviconSvgBytes;
     private final byte[] caliberDuoCssBytes;
+    private final byte[] caliberDisplayBoldBytes;
     private final byte[] caliberDisplaySemiBoldBytes;
     private final byte[] caliberTextMediumBytes;
     private final byte[] caliberTextRegularBytes;
@@ -50,6 +51,7 @@ public final class ShopDemoServer {
         this.appJsBytes = loadClasspathAsset("/static/app.js");
         this.faviconSvgBytes = loadClasspathAsset("/static/favicon.svg");
         this.caliberDuoCssBytes = loadClasspathAsset("/static/fonts/caliber-duo.css");
+        this.caliberDisplayBoldBytes = loadClasspathAsset("/static/fonts/CaliberDisplay-Bold.woff2");
         this.caliberDisplaySemiBoldBytes = loadClasspathAsset("/static/fonts/CaliberDisplay-SemiBold.woff2");
         this.caliberTextMediumBytes = loadClasspathAsset("/static/fonts/CaliberText-Medium.woff2");
         this.caliberTextRegularBytes = loadClasspathAsset("/static/fonts/CaliberText-Regular.woff2");
@@ -213,6 +215,13 @@ public final class ShopDemoServer {
                         200,
                         "text/css; charset=utf-8",
                         caliberDuoCssBytes,
+                        method
+                );
+                case "/fonts/CaliberDisplay-Bold.woff2" -> sendBytes(
+                        exchange,
+                        200,
+                        "font/woff2",
+                        caliberDisplayBoldBytes,
                         method
                 );
                 case "/fonts/CaliberDisplay-SemiBold.woff2" -> sendBytes(

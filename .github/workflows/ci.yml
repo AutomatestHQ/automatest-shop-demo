@@ -237,14 +237,20 @@ jobs:
               assert 'data-geometry="caliber-v1"' in brand_file.read_text(encoding="utf-8"), f"{name} missing caliber-v1 marker"
 
           manifest = json.loads(Path("assets/brand/caliber-duo-font-manifest.json").read_text(encoding="utf-8"))
+          assert "pendingUpstream" not in manifest, "Unexpected pendingUpstream after full Caliber Duo v1.0.0 sync"
           expected = {
               entry["woff2"]["file"]: (entry["woff2"]["bytes"], entry["woff2"]["sha256"])
               for entry in manifest["fonts"]
           }
+          expected_ttfs = {
+              entry["ttf"]["file"]: (entry["ttf"]["bytes"], entry["ttf"]["sha256"])
+              for entry in manifest["fonts"]
+          }
+          assert len(expected) == 4 and len(expected_ttfs) == 4, (len(expected), len(expected_ttfs))
           duo_css = Path("src/main/resources/static/fonts/caliber-duo.css").read_text(encoding="utf-8")
           duo_css_nc = re.sub(r"/\*.*?\*/", "", duo_css, flags=re.S)
           refs = re.findall(r"url\('\./([^']+)'\)", duo_css_nc)
-          assert refs, "caliber-duo.css declares no font URLs"
+          assert sorted(refs) == sorted(expected), f"caliber-duo.css refs {sorted(refs)} != {sorted(expected)}"
           for ref in refs:
               p = Path("src/main/resources/static/fonts") / ref
               assert p.is_file(), f"Missing font referenced by caliber-duo.css: {p}"
@@ -255,11 +261,18 @@ jobs:
               exp_bytes, exp_sha = expected[ref]
               assert len(data) == exp_bytes, f"{ref}: manifest byte mismatch"
               assert hashlib.sha256(data).hexdigest() == exp_sha, f"{ref}: manifest sha256 mismatch"
+          for tname, (exp_bytes, exp_sha) in sorted(expected_ttfs.items()):
+              tp = Path("assets/brand/fonts") / tname
+              assert tp.is_file(), f"Missing TTF master: {tp}"
+              tdata = tp.read_bytes()
+              assert len(tdata) >= 12 and tdata[:4] == b"\x00\x01\x00\x00", f"{tname}: invalid TTF sfnt magic"
+              assert len(tdata) == exp_bytes, f"{tname}: manifest byte mismatch"
+              assert hashlib.sha256(tdata).hexdigest() == exp_sha, f"{tname}: manifest sha256 mismatch"
 
           styles_css = Path("src/main/resources/static/styles.css").read_text(encoding="utf-8")
           assert "var(--caliber-font-display)" in styles_css, "styles.css missing --caliber-font-display"
           assert "var(--caliber-font-text)" in styles_css, "styles.css missing --caliber-font-text"
-          print(f"Caliber Duo verified ({len(refs)} valid WOFF2 font(s), 2 mirrored lockup SVGs).")
+          print(f"Caliber Duo verified ({len(refs)} valid WOFF2 font(s), {len(expected_ttfs)} TTF master(s), 2 mirrored lockup SVGs).")
           EOF
 
       - uses: actions/setup-java@v4
@@ -321,6 +334,7 @@ jobs:
           printf '%s\n' "$fav_ico_hdrs" | grep -qi 'content-type: image/svg+xml'
           for asset in \
             "/fonts/caliber-duo.css|text/css" \
+            "/fonts/CaliberDisplay-Bold.woff2|font/woff2" \
             "/fonts/CaliberDisplay-SemiBold.woff2|font/woff2" \
             "/fonts/CaliberText-Medium.woff2|font/woff2" \
             "/fonts/CaliberText-Regular.woff2|font/woff2" \

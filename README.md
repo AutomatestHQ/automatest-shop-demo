@@ -128,13 +128,10 @@ java -jar target/automatest-shop-demo.jar --benchmark-negative-oracle=D6 --bench
 
 ## Brand & Typography (`Caliber Duo` v1.0.0)
 
-Self-hosted verified subset synced from `AutomatestHQ/automatest-brain@7e3674ec` (`MIT OR OFL-1.1`, `0` third-party font CDN requests):
+Self-hosted complete v1.0.0 suite synced from `AutomatestHQ/automatest-brain@8357f02afd` (`MIT OR OFL-1.1`, `0` third-party font CDN requests):
 
 - **Lockups:** `assets/brand/automatest-lockup-{light,dark}.svg` (mirrored to `src/main/resources/static/` for HTTP serving, `data-geometry="caliber-v1"`, `962.2x240`, Space-Separated Title Case `Automatest`).
-- **Fonts (`12,264 B` verified WOFF2 subset):** `CaliberDisplay-SemiBold.woff2` (`600`), `CaliberText-Medium.woff2` (`500`), `CaliberText-Regular.woff2` (`400`), `caliber-duo.css`, and `assets/brand/caliber-duo-font-manifest.json`.
-- **Pending Upstream (`Related to #6`, upstream `AutomatestHQ/automatest-brain#52`):**
-  - `CaliberDisplay-Bold.woff2` (`1L1TP2_GBbolctWyJ8m7n-CFrv9ADqkaK`) is truncated to `3503 B` (`sha256: 61f8be32360ab158285d273a5773b129aada0bdc92cb972f8ed1bafe78a798c0`, 1 byte short of WOFF2 header/manifest `3504 B` / `d3b3cecc85144a915fd491552df144804591939157b4354d8febcc92c3b3ce31`) and fails Brotli decompression; omitted along with its `@font-face` rule until a clean upload lands.
-  - `.ttf` masters absent from Drive: `CaliberDisplay-Bold.ttf`, `CaliberDisplay-SemiBold.ttf`, `CaliberText-Regular.ttf`.
+- **Fonts (`15,768 B` verified 4-weight WOFF2 suite + 4 TTF masters):** `CaliberDisplay-Bold.woff2` (`700`, `3,504 B`), `CaliberDisplay-SemiBold.woff2` (`600`, `3,480 B`), `CaliberText-Medium.woff2` (`500`, `3,952 B`), and `CaliberText-Regular.woff2` (`400`, `4,832 B`) served from `src/main/resources/static/fonts/` with `caliber-duo.css` (retaining `'JetBrains Mono'` for monospace); all 4 `.ttf` masters (`CaliberDisplay-Bold.ttf`, `CaliberDisplay-SemiBold.ttf`, `CaliberText-Medium.ttf`, `CaliberText-Regular.ttf`) archived under `assets/brand/fonts/` alongside `assets/brand/caliber-duo-font-manifest.json`.
 
 ---
 
