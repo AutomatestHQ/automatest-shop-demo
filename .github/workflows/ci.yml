@@ -238,15 +238,60 @@ jobs:
 
           manifest = json.loads(Path("assets/brand/caliber-duo-font-manifest.json").read_text(encoding="utf-8"))
           assert "pendingUpstream" not in manifest, "Unexpected pendingUpstream after full Caliber Duo v1.0.0 sync"
+          canonical_woff2 = {
+              "CaliberDisplay-Bold.woff2",
+              "CaliberDisplay-SemiBold.woff2",
+              "CaliberText-Medium.woff2",
+              "CaliberText-Regular.woff2",
+          }
+          canonical_ttfs = {
+              "CaliberDisplay-Bold.ttf",
+              "CaliberDisplay-SemiBold.ttf",
+              "CaliberText-Medium.ttf",
+              "CaliberText-Regular.ttf",
+          }
+
+          def assert_unique_names(names, label):
+              assert all(isinstance(n, str) and n for n in names), f"Invalid {label} font filename(s): {names}"
+              seen, dups, seen_cf, cf_dups = set(), [], set(), []
+              for n in names:
+                  if n in seen:
+                      dups.append(n)
+                  seen.add(n)
+                  cf = n.casefold()
+                  if cf in seen_cf and n not in dups:
+                      cf_dups.append(n)
+                  seen_cf.add(cf)
+              assert not dups, f"Duplicate {label} font filename(s) in manifest: {dups}"
+              assert not cf_dups, f"Case-colliding {label} font filename(s) in manifest: {cf_dups}"
+
+          def assert_exact_dir(directory, expected_names):
+              assert directory.is_dir() and not directory.is_symlink(), f"Invalid font directory: {directory}"
+              entries = list(directory.iterdir())
+              for entry in entries:
+                  assert not entry.is_symlink() and entry.is_file(), f"Unexpected symlink or non-file in {directory}: {entry}"
+              names = {e.name for e in entries}
+              assert names == expected_names, f"Unexpected entries in {directory}: {sorted(names)} != {sorted(expected_names)}"
+
+          fonts = manifest["fonts"]
+          assert isinstance(fonts, list), "manifest['fonts'] must be a list"
+          woff2_files = [entry["woff2"]["file"] for entry in fonts]
+          ttf_files = [entry["ttf"]["file"] for entry in fonts]
+          assert_unique_names(woff2_files, "WOFF2")
+          assert_unique_names(ttf_files, "TTF")
+          assert len(woff2_files) == 4 and len(ttf_files) == 4, (len(woff2_files), len(ttf_files))
+          assert set(woff2_files) == canonical_woff2, f"Unexpected WOFF2 set: {sorted(set(woff2_files))} != {sorted(canonical_woff2)}"
+          assert set(ttf_files) == canonical_ttfs, f"Unexpected TTF set: {sorted(set(ttf_files))} != {sorted(canonical_ttfs)}"
           expected = {
               entry["woff2"]["file"]: (entry["woff2"]["bytes"], entry["woff2"]["sha256"])
-              for entry in manifest["fonts"]
+              for entry in fonts
           }
           expected_ttfs = {
               entry["ttf"]["file"]: (entry["ttf"]["bytes"], entry["ttf"]["sha256"])
-              for entry in manifest["fonts"]
+              for entry in fonts
           }
-          assert len(expected) == 4 and len(expected_ttfs) == 4, (len(expected), len(expected_ttfs))
+          assert_exact_dir(Path("src/main/resources/static/fonts"), canonical_woff2 | {"caliber-duo.css"})
+          assert_exact_dir(Path("assets/brand/fonts"), canonical_ttfs)
           duo_css = Path("src/main/resources/static/fonts/caliber-duo.css").read_text(encoding="utf-8")
           duo_css_nc = re.sub(r"/\*.*?\*/", "", duo_css, flags=re.S)
           refs = re.findall(r"url\('\./([^']+)'\)", duo_css_nc)
