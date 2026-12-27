@@ -1,0 +1,981 @@
+#!/usr/bin/env python3
+"""Verify Caliber Duo fonts, lockups, manifest integrity, and CSS contracts.
+
+Uses a strict single-pass W3C CSS Syntax Level 3 lexer and recursive-descent
+parser (stdlib-only) to eliminate comment/string/url() desyncs and fail closed
+on malformed or disallowed CSS constructs.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import struct
+import sys
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable, Sequence, Union
+
+CANONICAL_FONTS: dict[tuple[str, str, int], tuple[str, str]] = {
+    ("Caliber Display", "Bold", 700): ("CaliberDisplay-Bold.woff2", "CaliberDisplay-Bold.ttf"),
+    ("Caliber Display", "SemiBold", 600): ("CaliberDisplay-SemiBold.woff2", "CaliberDisplay-SemiBold.ttf"),
+    ("Caliber Text", "Medium", 500): ("CaliberText-Medium.woff2", "CaliberText-Medium.ttf"),
+    ("Caliber Text", "Regular", 400): ("CaliberText-Regular.woff2", "CaliberText-Regular.ttf"),
+}
+CANONICAL_WOFF2 = {w for w, _ in CANONICAL_FONTS.values()}
+CANONICAL_TTFS = {t for _, t in CANONICAL_FONTS.values()}
+REQUIRED_FONT_FACE_DESCRIPTORS = frozenset(
+    {"font-family", "src", "font-weight", "font-style", "font-display"}
+)
+REQUIRED_ROOT_FONT_VARS: dict[str, str] = {
+    "--caliber-font-display": "Caliber Display",
+    "--caliber-font-text": "Caliber Text",
+}
+SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
+CANONICAL_URL_RE = re.compile(r"\./([A-Za-z0-9._-]+)")
+MAX_PARSE_DEPTH = 64
+
+
+class CssSyntaxError(AssertionError):
+    """Raised when CSS fails strict CSS Syntax Level 3 lexing or parsing."""
+
+
+@dataclass(frozen=True)
+class Token:
+    kind: str
+    value: str
+    unit: str = ""
+
+
+@dataclass(frozen=True)
+class SimpleBlock:
+    token: str  # "{", "(", "["
+    values: tuple["ComponentValue", ...]
+
+
+@dataclass(frozen=True)
+class FunctionBlock:
+    name: str
+    values: tuple["ComponentValue", ...]
+
+
+ComponentValue = Union[Token, SimpleBlock, FunctionBlock]
+
+
+@dataclass(frozen=True)
+class AtRule:
+    name: str
+    prelude: tuple[ComponentValue, ...]
+    block: SimpleBlock | None
+
+
+@dataclass(frozen=True)
+class QualifiedRule:
+    prelude: tuple[ComponentValue, ...]
+    block: SimpleBlock
+
+
+Rule = Union[AtRule, QualifiedRule]
+
+
+def _is_ws(ch: str) -> bool:
+    return ch in (" ", "\t", "\n")
+
+
+def _is_digit(ch: str) -> bool:
+    return "0" <= ch <= "9"
+
+
+def _is_ident_start(ch: str) -> bool:
+    return ("a" <= ch <= "z") or ("A" <= ch <= "Z") or ch == "_" or ord(ch) >= 0x80
+
+
+def _is_ident(ch: str) -> bool:
+    return _is_ident_start(ch) or _is_digit(ch) or ch == "-"
+
+
+def _is_non_printable(ch: str) -> bool:
+    code = ord(ch)
+    return code <= 0x08 or code == 0x0B or (0x0E <= code <= 0x1F) or code == 0x7F
+
+
+def _starts_ident(css: str, i: int) -> bool:
+    n = len(css)
+    if i >= n:
+        return False
+    ch = css[i]
+    if ch == "\\":
+        raise CssSyntaxError("Unexpected CSS escape")
+    if _is_ident_start(ch):
+        return True
+    if ch == "-":
+        if i + 1 < n:
+            nxt = css[i + 1]
+            if nxt == "\\":
+                raise CssSyntaxError("Unexpected CSS escape")
+            if _is_ident_start(nxt) or nxt == "-":
+                return True
+    return False
+
+
+def _starts_number(css: str, i: int) -> bool:
+    n = len(css)
+    if i >= n:
+        return False
+    ch = css[i]
+    if ch in ("+", "-"):
+        if i + 1 < n and _is_digit(css[i + 1]):
+            return True
+        if i + 2 < n and css[i + 1] == "." and _is_digit(css[i + 2]):
+            return True
+        return False
+    if ch == ".":
+        return i + 1 < n and _is_digit(css[i + 1])
+    return _is_digit(ch)
+
+
+def _consume_ident(css: str, i: int) -> tuple[str, int]:
+    n = len(css)
+    start = i
+    while i < n:
+        ch = css[i]
+        if ch == "\\":
+            raise CssSyntaxError("Unexpected CSS escape in identifier")
+        if _is_ident(ch):
+            i += 1
+        else:
+            break
+    return css[start:i], i
+
+
+def _consume_number(css: str, i: int) -> tuple[str, int]:
+    n = len(css)
+    start = i
+    if i < n and css[i] in ("+", "-"):
+        i += 1
+    while i < n and _is_digit(css[i]):
+        i += 1
+    if i + 1 < n and css[i] == "." and _is_digit(css[i + 1]):
+        i += 2
+        while i < n and _is_digit(css[i]):
+            i += 1
+    if i < n and css[i] in ("e", "E"):
+        j = i + 1
+        if j < n and css[j] in ("+", "-"):
+            j += 1
+        if j < n and _is_digit(css[j]):
+            i = j + 1
+            while i < n and _is_digit(css[i]):
+                i += 1
+    return css[start:i], i
+
+
+def _consume_unquoted_url(css: str, i: int) -> tuple[str, int]:
+    """CSS Syntax L3 §4.3.6 consume a url token (strict fail-closed)."""
+    n = len(css)
+    if i >= n:
+        raise CssSyntaxError("Unclosed CSS url()")
+    if css[i] == ")":
+        return "", i + 1
+    buf: list[str] = []
+    while i < n:
+        ch = css[i]
+        if ch == ")":
+            return "".join(buf), i + 1
+        if _is_ws(ch):
+            while i < n and _is_ws(css[i]):
+                i += 1
+            if i < n and css[i] == ")":
+                return "".join(buf), i + 1
+            raise CssSyntaxError("Malformed unquoted CSS url() (<bad-url-token>)")
+        if ch == "\\":
+            raise CssSyntaxError("Unexpected CSS escape in unquoted url()")
+        if ch in ('"', "'", "(") or _is_non_printable(ch):
+            raise CssSyntaxError(
+                f"Disallowed character {ch!r} in unquoted CSS url() (<bad-url-token>)"
+            )
+        buf.append(ch)
+        i += 1
+    raise CssSyntaxError("Unclosed CSS url()")
+
+
+def tokenize_css(css: str) -> list[Token]:
+    """Strict single-pass CSS Syntax Level 3 tokenizer (fail-closed)."""
+    if "\x00" in css:
+        raise CssSyntaxError("Disallowed NUL byte in CSS")
+    if "\ufeff" in css:
+        raise CssSyntaxError("Disallowed UTF-8 BOM (U+FEFF) in CSS")
+    for ch in css:
+        if 0xD800 <= ord(ch) <= 0xDFFF:
+            raise CssSyntaxError("Disallowed surrogate code point in CSS")
+
+    # CSS Syntax L3 §3.3 input preprocessing
+    css = css.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n")
+
+    tokens: list[Token] = []
+    i = 0
+    n = len(css)
+
+    single_tokens = {
+        ":": "COLON",
+        ";": "SEMICOLON",
+        ",": "COMMA",
+        "(": "LPAREN",
+        ")": "RPAREN",
+        "[": "LBRACKET",
+        "]": "RBRACKET",
+        "{": "LBRACE",
+        "}": "RBRACE",
+    }
+
+    while i < n:
+        ch = css[i]
+
+        # CSS Syntax L3 §4.3.2 comments (discarded as token boundaries)
+        if ch == "/" and i + 1 < n and css[i + 1] == "*":
+            end = css.find("*/", i + 2)
+            if end == -1:
+                raise CssSyntaxError("Unclosed CSS comment")
+            i = end + 2
+            continue
+        if ch == "*" and i + 1 < n and css[i + 1] == "/":
+            raise CssSyntaxError("Stray CSS comment closer '*/'")
+
+        # Whitespace
+        if _is_ws(ch):
+            start = i
+            while i < n and _is_ws(css[i]):
+                i += 1
+            tokens.append(Token("WHITESPACE", css[start:i]))
+            continue
+
+        # Control chars outside comments/strings
+        if _is_non_printable(ch):
+            raise CssSyntaxError(f"Disallowed control character {ch!r} in CSS")
+
+        # Escapes forbidden everywhere outside comments
+        if ch == "\\":
+            raise CssSyntaxError("Unexpected CSS escape")
+
+        # Strings (§4.3.5)
+        if ch in ("'", '"'):
+            quote = ch
+            i += 1
+            start = i
+            while i < n and css[i] != quote:
+                c = css[i]
+                if c == "\n":
+                    raise CssSyntaxError("Unescaped newline in CSS string (<bad-string-token>)")
+                if c == "\\":
+                    raise CssSyntaxError("Unexpected CSS escape in CSS string")
+                i += 1
+            if i >= n:
+                raise CssSyntaxError("Unclosed CSS string")
+            tokens.append(Token("STRING", css[start:i]))
+            i += 1
+            continue
+
+        # Hash (§4.3.1)
+        if ch == "#":
+            if i + 1 < n and css[i + 1] == "\\":
+                raise CssSyntaxError("Unexpected CSS escape after '#'")
+            if i + 1 < n and _is_ident(css[i + 1]):
+                name, i = _consume_ident(css, i + 1)
+                tokens.append(Token("HASH", name))
+            else:
+                tokens.append(Token("DELIM", "#"))
+                i += 1
+            continue
+
+        # At-keyword (§4.3.1)
+        if ch == "@":
+            if _starts_ident(css, i + 1):
+                name, i = _consume_ident(css, i + 1)
+                tokens.append(Token("AT_KEYWORD", name))
+            else:
+                tokens.append(Token("DELIM", "@"))
+                i += 1
+            continue
+
+        # CDO (§4.3.1)
+        if ch == "<" and css[i : i + 4] == "<!--":
+            tokens.append(Token("CDO", "<!--"))
+            i += 4
+            continue
+
+        # Numeric tokens (§4.3.1 / §4.3.3) — checked before '-' CDC/ident
+        if _starts_number(css, i):
+            num_raw, i = _consume_number(css, i)
+            if _starts_ident(css, i):
+                unit, i = _consume_ident(css, i)
+                tokens.append(Token("DIMENSION", num_raw, unit))
+            elif i < n and css[i] == "%":
+                tokens.append(Token("PERCENTAGE", num_raw))
+                i += 1
+            else:
+                tokens.append(Token("NUMBER", num_raw))
+            continue
+
+        # CDC (§4.3.1) — checked after numeric and before '-' ident
+        if ch == "-" and css[i : i + 3] == "-->":
+            tokens.append(Token("CDC", "-->"))
+            i += 3
+            continue
+
+        # Ident-like tokens (§4.3.4): ident, function, url
+        if _starts_ident(css, i):
+            name, i = _consume_ident(css, i)
+            if i < n and css[i] == "(":
+                i += 1
+                if name.lower() == "url":
+                    k = i
+                    while k < n and _is_ws(css[k]):
+                        k += 1
+                    if k < n and css[k] in ("'", '"'):
+                        tokens.append(Token("FUNCTION", name))
+                    else:
+                        url_val, i = _consume_unquoted_url(css, k)
+                        tokens.append(Token("URL", url_val))
+                else:
+                    tokens.append(Token("FUNCTION", name))
+            else:
+                tokens.append(Token("IDENT", name))
+            continue
+
+        # Single-char structural tokens
+        tok_kind = single_tokens.get(ch)
+        if tok_kind is not None:
+            tokens.append(Token(tok_kind, ch))
+            i += 1
+            continue
+
+        # Fallback DELIM
+        tokens.append(Token("DELIM", ch))
+        i += 1
+
+    return tokens
+
+
+class _CssParser:
+    """Strict CSS Syntax Level 3 recursive-descent parser."""
+
+    _OPEN_TO_CLOSE = {
+        "LBRACE": ("{", "RBRACE"),
+        "LPAREN": ("(", "RPAREN"),
+        "LBRACKET": ("[", "RBRACKET"),
+    }
+    _CLOSERS = frozenset({"RBRACE", "RPAREN", "RBRACKET"})
+
+    def __init__(self, tokens: Sequence[Token]) -> None:
+        self._tokens = tokens
+        self._pos = 0
+        self._n = len(tokens)
+
+    def _peek(self) -> Token | None:
+        return self._tokens[self._pos] if self._pos < self._n else None
+
+    def _next(self) -> Token:
+        tok = self._tokens[self._pos]
+        self._pos += 1
+        return tok
+
+    def parse_stylesheet(self) -> list[Rule]:
+        rules: list[Rule] = []
+        while self._pos < self._n:
+            tok = self._peek()
+            assert tok is not None
+            if tok.kind == "WHITESPACE":
+                self._next()
+                continue
+            if tok.kind in ("CDO", "CDC"):
+                raise CssSyntaxError(f"Disallowed CSS token {tok.value!r}")
+            if tok.kind in self._CLOSERS:
+                raise CssSyntaxError(f"Unexpected closing token {tok.value!r}")
+            if tok.kind == "SEMICOLON":
+                raise CssSyntaxError("Unexpected stray ';' at top level")
+            if tok.kind == "AT_KEYWORD":
+                rules.append(self._consume_at_rule(depth=0))
+            else:
+                rules.append(self._consume_qualified_rule(depth=0))
+        return rules
+
+    def _consume_component_value(self, depth: int) -> ComponentValue:
+        if depth > MAX_PARSE_DEPTH:
+            raise CssSyntaxError("CSS nesting depth limit exceeded")
+        tok = self._next()
+        if tok.kind in self._OPEN_TO_CLOSE:
+            open_ch, close_kind = self._OPEN_TO_CLOSE[tok.kind]
+            return self._consume_simple_block(open_ch, close_kind, depth + 1)
+        if tok.kind == "FUNCTION":
+            return self._consume_function(tok.value, depth + 1)
+        if tok.kind in self._CLOSERS:
+            raise CssSyntaxError(f"Unexpected closing token {tok.value!r}")
+        if tok.kind in ("CDO", "CDC"):
+            raise CssSyntaxError(f"Disallowed CSS token {tok.value!r}")
+        return tok
+
+    def _consume_simple_block(self, open_ch: str, close_kind: str, depth: int) -> SimpleBlock:
+        values: list[ComponentValue] = []
+        while self._pos < self._n:
+            tok = self._peek()
+            assert tok is not None
+            if tok.kind == close_kind:
+                self._next()
+                return SimpleBlock(open_ch, tuple(values))
+            if tok.kind in self._CLOSERS:
+                raise CssSyntaxError(f"Mismatched closing token {tok.value!r} for {open_ch!r}")
+            values.append(self._consume_component_value(depth))
+        raise CssSyntaxError(f"Unclosed {open_ch!r} block in CSS")
+
+    def _consume_function(self, name: str, depth: int) -> FunctionBlock:
+        values: list[ComponentValue] = []
+        while self._pos < self._n:
+            tok = self._peek()
+            assert tok is not None
+            if tok.kind == "RPAREN":
+                self._next()
+                return FunctionBlock(name, tuple(values))
+            if tok.kind in self._CLOSERS:
+                raise CssSyntaxError(f"Mismatched closing token {tok.value!r} in {name}()")
+            values.append(self._consume_component_value(depth))
+        raise CssSyntaxError(f"Unclosed CSS function {name}(")
+
+    def _consume_at_rule(self, depth: int) -> AtRule:
+        at_tok = self._next()
+        prelude: list[ComponentValue] = []
+        while self._pos < self._n:
+            tok = self._peek()
+            assert tok is not None
+            if tok.kind == "SEMICOLON":
+                self._next()
+                return AtRule(at_tok.value, tuple(prelude), None)
+            if tok.kind == "LBRACE":
+                self._next()
+                block = self._consume_simple_block("{", "RBRACE", depth + 1)
+                return AtRule(at_tok.value, tuple(prelude), block)
+            if tok.kind in self._CLOSERS:
+                raise CssSyntaxError(f"Unexpected closing token {tok.value!r} in @{at_tok.value}")
+            prelude.append(self._consume_component_value(depth))
+        raise CssSyntaxError(f"Unterminated @{at_tok.value} rule")
+
+    def _consume_qualified_rule(self, depth: int) -> QualifiedRule:
+        prelude: list[ComponentValue] = []
+        while self._pos < self._n:
+            tok = self._peek()
+            assert tok is not None
+            if tok.kind == "LBRACE":
+                self._next()
+                block = self._consume_simple_block("{", "RBRACE", depth + 1)
+                if not _strip_ws(prelude):
+                    raise CssSyntaxError("Empty qualified rule selector before '{'")
+                return QualifiedRule(tuple(prelude), block)
+            if tok.kind in self._CLOSERS:
+                raise CssSyntaxError(f"Unexpected closing token {tok.value!r} in qualified rule")
+            prelude.append(self._consume_component_value(depth))
+        raise CssSyntaxError("Unterminated qualified rule (missing '{')")
+
+
+def parse_stylesheet(css: str) -> list[Rule]:
+    """Lex and parse CSS into a strict list of top-level rules."""
+    tokens = tokenize_css(css)
+    return _CssParser(tokens).parse_stylesheet()
+
+
+def _strip_ws(values: Sequence[ComponentValue]) -> list[ComponentValue]:
+    return [v for v in values if not (isinstance(v, Token) and v.kind == "WHITESPACE")]
+
+
+def _trim_ws(values: Sequence[ComponentValue]) -> list[ComponentValue]:
+    start = 0
+    end = len(values)
+    while start < end and isinstance(values[start], Token) and values[start].kind == "WHITESPACE":
+        start += 1
+    while end > start and isinstance(values[end - 1], Token) and values[end - 1].kind == "WHITESPACE":
+        end -= 1
+    return list(values[start:end])
+
+
+def _split_declarations(block: SimpleBlock, context: str) -> list[tuple[str, list[ComponentValue]]]:
+    """Strictly parse a semicolon-delimited declaration block (no nested blocks/at-rules)."""
+    chunks: list[list[ComponentValue]] = []
+    cur: list[ComponentValue] = []
+    for item in block.values:
+        if isinstance(item, SimpleBlock) and item.token == "{":
+            raise CssSyntaxError(f"Nested '{{' block disallowed inside {context}")
+        if isinstance(item, Token) and item.kind == "AT_KEYWORD":
+            raise CssSyntaxError(f"Nested at-rule @{item.value} disallowed inside {context}")
+        if isinstance(item, Token) and item.kind == "SEMICOLON":
+            chunks.append(cur)
+            cur = []
+        else:
+            cur.append(item)
+    chunks.append(cur)
+
+    decls: list[tuple[str, list[ComponentValue]]] = []
+    for raw in chunks:
+        trimmed = _trim_ws(raw)
+        if not trimmed:
+            continue
+        colon_idx = next(
+            (idx for idx, item in enumerate(trimmed) if isinstance(item, Token) and item.kind == "COLON"),
+            None,
+        )
+        if colon_idx is None:
+            raise CssSyntaxError(f"Malformed declaration missing ':' in {context}")
+        name_part = _strip_ws(trimmed[:colon_idx])
+        if len(name_part) != 1 or not isinstance(name_part[0], Token) or name_part[0].kind != "IDENT":
+            raise CssSyntaxError(f"Malformed property name in {context}")
+        val_part = _trim_ws(trimmed[colon_idx + 1 :])
+        if not val_part:
+            raise CssSyntaxError(f"Empty declaration value for {name_part[0].value!r} in {context}")
+        decls.append((name_part[0].value, val_part))
+    return decls
+
+
+def _scan_disallowed_constructs(
+    values: Sequence[ComponentValue],
+    allowed_url_ids: set[int],
+) -> None:
+    """Recursively reject forbidden resource functions, stray url(), and 'url (' patterns."""
+    non_ws = _strip_ws(values)
+    for idx, item in enumerate(non_ws):
+        if isinstance(item, Token) and item.kind == "IDENT" and item.value.lower() == "url":
+            if idx + 1 < len(non_ws) and isinstance(non_ws[idx + 1], SimpleBlock) and non_ws[idx + 1].token == "(":
+                raise CssSyntaxError("Disallowed whitespace or comment before '(' in CSS url()")
+
+    for item in values:
+        if isinstance(item, Token):
+            if item.kind == "URL" and id(item) not in allowed_url_ids:
+                raise CssSyntaxError(f"Disallowed CSS url({item.value!r}) outside @font-face src")
+        elif isinstance(item, FunctionBlock):
+            fname = item.name.lower()
+            if fname == "image-set" or fname.endswith("-image-set"):
+                raise CssSyntaxError(f"Disallowed {item.name}() in caliber-duo.css")
+            if fname == "src":
+                raise CssSyntaxError("Disallowed CSS src() function in caliber-duo.css")
+            if fname == "url" and id(item) not in allowed_url_ids:
+                raise CssSyntaxError("Disallowed CSS url() outside @font-face src")
+            _scan_disallowed_constructs(item.values, allowed_url_ids)
+        elif isinstance(item, SimpleBlock):
+            _scan_disallowed_constructs(item.values, allowed_url_ids)
+
+
+def _extract_canonical_url(cv: ComponentValue) -> str:
+    if isinstance(cv, Token) and cv.kind == "URL":
+        raw = cv.value
+    elif isinstance(cv, FunctionBlock) and cv.name.lower() == "url":
+        args = _strip_ws(cv.values)
+        if len(args) != 1 or not isinstance(args[0], Token) or args[0].kind != "STRING":
+            raise CssSyntaxError("Malformed quoted CSS url() in @font-face src")
+        raw = args[0].value
+    else:
+        raise CssSyntaxError(f"Expected url() in @font-face src, got {cv!r}")
+
+    m = CANONICAL_URL_RE.fullmatch(raw)
+    if not m or m.group(1) in (".", ".."):
+        raise CssSyntaxError(f"Disallowed CSS url({raw!r}) in caliber-duo.css")
+    return m.group(1)
+
+
+def _validate_font_face_src(val_tokens: Sequence[ComponentValue]) -> tuple[str, ComponentValue]:
+    items = _strip_ws(val_tokens)
+    if len(items) != 2:
+        raise CssSyntaxError("Disallowed @font-face src: expected strictly url(...) format('woff2')")
+    url_cv, fmt_cv = items
+    ref = _extract_canonical_url(url_cv)
+
+    if not isinstance(fmt_cv, FunctionBlock) or fmt_cv.name.lower() != "format":
+        raise CssSyntaxError("Disallowed @font-face src: missing format('woff2')")
+    fmt_args = _strip_ws(fmt_cv.values)
+    if (
+        len(fmt_args) != 1
+        or not isinstance(fmt_args[0], Token)
+        or fmt_args[0].kind != "STRING"
+        or fmt_args[0].value.lower() != "woff2"
+    ):
+        raise CssSyntaxError("Disallowed @font-face src format(): expected 'woff2' or \"woff2\"")
+    return ref, url_cv
+
+
+def _has_important_flag(values: Sequence[ComponentValue]) -> bool:
+    non_ws = _strip_ws(values)
+    return (
+        len(non_ws) >= 2
+        and isinstance(non_ws[-2], Token)
+        and non_ws[-2].kind == "DELIM"
+        and non_ws[-2].value == "!"
+        and isinstance(non_ws[-1], Token)
+        and non_ws[-1].kind == "IDENT"
+        and non_ws[-1].value.lower() == "important"
+    )
+
+
+def _validate_font_stack(prop_name: str, expected_primary: str, val_tokens: Sequence[ComponentValue]) -> None:
+    if _has_important_flag(val_tokens):
+        raise CssSyntaxError(f"Disallowed !important on {prop_name} in :root")
+    segments: list[list[ComponentValue]] = []
+    cur: list[ComponentValue] = []
+    for item in val_tokens:
+        if isinstance(item, Token) and item.kind == "COMMA":
+            segments.append(_strip_ws(cur))
+            cur = []
+        else:
+            cur.append(item)
+    segments.append(_strip_ws(cur))
+
+    if not segments or not segments[0]:
+        raise CssSyntaxError(f"Empty font stack for {prop_name} in :root")
+    first = segments[0]
+    if len(first) != 1 or not isinstance(first[0], Token) or first[0].kind != "STRING" or first[0].value != expected_primary:
+        raise CssSyntaxError(
+            f":root {prop_name} must start with {expected_primary!r}"
+        )
+    for seg in segments[1:]:
+        if not seg:
+            raise CssSyntaxError(f"Empty fallback entry in :root {prop_name}")
+        if not all(isinstance(t, Token) and t.kind in ("STRING", "IDENT") for t in seg):
+            raise CssSyntaxError(f"Disallowed token in :root {prop_name} fallback stack")
+
+
+def _is_root_selector(prelude: Sequence[ComponentValue]) -> bool:
+    trimmed = _trim_ws(prelude)
+    return (
+        len(trimmed) == 2
+        and isinstance(trimmed[0], Token)
+        and trimmed[0].kind == "COLON"
+        and isinstance(trimmed[1], Token)
+        and trimmed[1].kind == "IDENT"
+        and trimmed[1].value.lower() == "root"
+    )
+
+
+def verify_caliber_duo_css(
+    duo_css: str,
+    expected_meta: dict[str, tuple[str, int]],
+) -> list[str]:
+    """Validate caliber-duo.css via CSS Syntax L3 AST and return referenced WOFF2 filenames."""
+    rules = parse_stylesheet(duo_css)
+
+    allowed_url_ids: set[int] = set()
+    ff_refs: list[str] = []
+    ff_seen: set[str] = set()
+    root_props: dict[str, list[ComponentValue]] = {}
+
+    for rule in rules:
+        if isinstance(rule, AtRule):
+            if rule.name.lower() != "font-face":
+                raise CssSyntaxError(f"Disallowed CSS at-rule @{rule.name} in caliber-duo.css")
+            if _strip_ws(rule.prelude):
+                raise CssSyntaxError("Malformed @font-face rule: unexpected prelude before '{'")
+            if rule.block is None:
+                raise CssSyntaxError("Malformed @font-face rule: missing '{ ... }' block")
+
+            decls = _split_declarations(rule.block, "@font-face")
+            props: dict[str, list[ComponentValue]] = {}
+            for raw_name, val in decls:
+                prop = raw_name.lower()
+                if prop in props:
+                    raise CssSyntaxError(f"Duplicate @font-face descriptor {prop!r}")
+                props[prop] = val
+            if set(props) != REQUIRED_FONT_FACE_DESCRIPTORS:
+                raise CssSyntaxError(f"Unexpected @font-face descriptors: {sorted(props)}")
+
+            ref, url_cv = _validate_font_face_src(props["src"])
+            if ref not in expected_meta or ref in ff_seen:
+                raise CssSyntaxError(f"Unexpected or duplicate @font-face url: {ref!r}")
+            allowed_url_ids.add(id(url_cv))
+
+            exp_fam, exp_wt = expected_meta[ref]
+            fam_vals = _strip_ws(props["font-family"])
+            if (
+                len(fam_vals) != 1
+                or not isinstance(fam_vals[0], Token)
+                or fam_vals[0].kind != "STRING"
+                or fam_vals[0].value != exp_fam
+            ):
+                raise CssSyntaxError(f"{ref}: font-family mismatch (expected {exp_fam!r})")
+
+            wt_vals = _strip_ws(props["font-weight"])
+            if (
+                len(wt_vals) != 1
+                or not isinstance(wt_vals[0], Token)
+                or wt_vals[0].kind != "NUMBER"
+                or wt_vals[0].value != str(exp_wt)
+            ):
+                raise CssSyntaxError(f"{ref}: font-weight mismatch (expected {exp_wt})")
+
+            style_vals = _strip_ws(props["font-style"])
+            if (
+                len(style_vals) != 1
+                or not isinstance(style_vals[0], Token)
+                or style_vals[0].kind != "IDENT"
+                or style_vals[0].value.lower() != "normal"
+            ):
+                raise CssSyntaxError(f"{ref}: font-style must be 'normal'")
+
+            disp_vals = _strip_ws(props["font-display"])
+            if (
+                len(disp_vals) != 1
+                or not isinstance(disp_vals[0], Token)
+                or disp_vals[0].kind != "IDENT"
+                or disp_vals[0].value.lower() != "swap"
+            ):
+                raise CssSyntaxError(f"{ref}: font-display must be 'swap'")
+
+            ff_seen.add(ref)
+            ff_refs.append(ref)
+        else:
+            if not _is_root_selector(rule.prelude):
+                raise CssSyntaxError("Disallowed CSS rule outside @font-face/:root in caliber-duo.css")
+            decls = _split_declarations(rule.block, ":root")
+            for prop_name, val in decls:
+                if not prop_name.startswith("--"):
+                    raise CssSyntaxError(f"Disallowed non-custom property {prop_name!r} in :root")
+                if _has_important_flag(val):
+                    raise CssSyntaxError(f"Disallowed !important on {prop_name!r} in :root")
+                if prop_name in root_props:
+                    raise CssSyntaxError(f"Duplicate :root custom property {prop_name!r}")
+                root_props[prop_name] = val
+
+    # Walk entire AST to guarantee zero stray url(), src(), image-set(), or 'url (' anywhere
+    for rule in rules:
+        _scan_disallowed_constructs(rule.prelude, allowed_url_ids)
+        if rule.block is not None:
+            _scan_disallowed_constructs(rule.block.values, allowed_url_ids)
+
+    if len(ff_refs) != len(expected_meta) or ff_seen != set(expected_meta):
+        raise CssSyntaxError(
+            f"@font-face refs {sorted(ff_seen)} != expected {sorted(expected_meta)}"
+        )
+
+    for var_name, expected_family in REQUIRED_ROOT_FONT_VARS.items():
+        if var_name not in root_props:
+            raise CssSyntaxError(f"caliber-duo.css :root missing {var_name}")
+        _validate_font_stack(var_name, expected_family, root_props[var_name])
+
+    return ff_refs
+
+
+def _collect_var_refs(values: Iterable[ComponentValue], found: set[str]) -> None:
+    for item in values:
+        if isinstance(item, FunctionBlock):
+            if item.name.lower() == "var":
+                non_ws = _strip_ws(item.values)
+                if (
+                    non_ws
+                    and isinstance(non_ws[0], Token)
+                    and non_ws[0].kind == "IDENT"
+                    and non_ws[0].value.startswith("--")
+                    and (
+                        len(non_ws) == 1
+                        or (isinstance(non_ws[1], Token) and non_ws[1].kind == "COMMA")
+                    )
+                ):
+                    found.add(non_ws[0].value)
+            _collect_var_refs(item.values, found)
+        elif isinstance(item, SimpleBlock):
+            _collect_var_refs(item.values, found)
+
+
+def verify_styles_css_tokens(styles_css: str) -> set[str]:
+    """Verify styles.css references Caliber Duo font tokens in live CSS (not comments/strings)."""
+    rules = parse_stylesheet(styles_css)
+    var_refs: set[str] = set()
+    for rule in rules:
+        _collect_var_refs(rule.prelude, var_refs)
+        if rule.block is not None:
+            _collect_var_refs(rule.block.values, var_refs)
+    for required_var in REQUIRED_ROOT_FONT_VARS:
+        assert required_var in var_refs, f"styles.css missing var({required_var})"
+    return var_refs
+
+
+def _assert_no_symlink_ancestors(root: Path, rel_path: Path) -> None:
+    assert not rel_path.is_absolute(), f"Expected relative path, got {rel_path}"
+    cur = root
+    for part in rel_path.parts:
+        cur = cur / part
+        assert not cur.is_symlink(), f"Unexpected symlink in path: {cur}"
+
+
+def _no_dup_keys(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    obj: dict[str, object] = {}
+    for k, v in pairs:
+        if k in obj:
+            raise AssertionError(f"Duplicate JSON key in manifest: {k!r}")
+        obj[k] = v
+    return obj
+
+
+def _no_json_const(tok: str) -> object:
+    raise AssertionError(f"Disallowed JSON constant in manifest: {tok!r}")
+
+
+def _assert_unique_names(names: Sequence[object], label: str) -> None:
+    assert all(isinstance(n, str) and n for n in names), f"Invalid {label} font filename(s): {names}"
+    seen: set[str] = set()
+    dups: list[str] = []
+    seen_cf: set[str] = set()
+    cf_dups: list[str] = []
+    for n in names:
+        assert isinstance(n, str)
+        if n in seen:
+            dups.append(n)
+        seen.add(n)
+        cf = n.casefold()
+        if cf in seen_cf and n not in dups:
+            cf_dups.append(n)
+        seen_cf.add(cf)
+    assert not dups, f"Duplicate {label} font filename(s) in manifest: {dups}"
+    assert not cf_dups, f"Case-colliding {label} font filename(s) in manifest: {cf_dups}"
+
+
+def _assert_exact_dir(root: Path, rel_dir: Path, expected_names: set[str]) -> None:
+    _assert_no_symlink_ancestors(root, rel_dir)
+    directory = root / rel_dir
+    assert directory.is_dir(), f"Invalid font directory: {directory}"
+    entries = list(directory.iterdir())
+    for entry in entries:
+        assert not entry.is_symlink() and entry.is_file(), (
+            f"Unexpected symlink or non-file in {directory}: {entry}"
+        )
+    names = {e.name for e in entries}
+    assert names == expected_names, (
+        f"Unexpected entries in {directory}: {sorted(names)} != {sorted(expected_names)}"
+    )
+
+
+def verify_repo(root: Path = Path(".")) -> str:
+    """Run complete Caliber Duo asset, manifest, CSS, and font binary verification."""
+    for name in ("automatest-lockup-light.svg", "automatest-lockup-dark.svg"):
+        brand_rel = Path("assets/brand") / name
+        static_rel = Path("src/main/resources/static") / name
+        for rel in (brand_rel, static_rel):
+            _assert_no_symlink_ancestors(root, rel)
+            fp = root / rel
+            assert fp.is_file(), f"Missing {fp}"
+        brand_file = root / brand_rel
+        static_file = root / static_rel
+        assert brand_file.read_bytes() == static_file.read_bytes(), (
+            f"{name} mismatch between assets/brand and static"
+        )
+        assert 'data-geometry="caliber-v1"' in brand_file.read_text(encoding="utf-8"), (
+            f"{name} missing caliber-v1 marker"
+        )
+
+    manifest_rel = Path("assets/brand/caliber-duo-font-manifest.json")
+    _assert_no_symlink_ancestors(root, manifest_rel)
+    manifest_path = root / manifest_rel
+    assert manifest_path.is_file(), f"Missing {manifest_path}"
+    manifest = json.loads(
+        manifest_path.read_text(encoding="utf-8"),
+        object_pairs_hook=_no_dup_keys,
+        parse_constant=_no_json_const,
+    )
+    assert isinstance(manifest, dict), "manifest root must be a JSON object"
+    assert "pendingUpstream" not in manifest, (
+        "Unexpected pendingUpstream after full Caliber Duo v1.0.0 sync"
+    )
+
+    fonts = manifest.get("fonts")
+    assert isinstance(fonts, list), "manifest['fonts'] must be a list"
+    assert all(
+        isinstance(e, dict) and isinstance(e.get("woff2"), dict) and isinstance(e.get("ttf"), dict)
+        for e in fonts
+    ), "Invalid font entry structure"
+    woff2_files = [entry["woff2"].get("file") for entry in fonts]
+    ttf_files = [entry["ttf"].get("file") for entry in fonts]
+    _assert_unique_names(woff2_files, "WOFF2")
+    _assert_unique_names(ttf_files, "TTF")
+    assert len(fonts) == len(CANONICAL_FONTS), len(fonts)
+    assert set(woff2_files) == CANONICAL_WOFF2, (
+        f"Unexpected WOFF2 set: {sorted(set(woff2_files))} != {sorted(CANONICAL_WOFF2)}"
+    )
+    assert set(ttf_files) == CANONICAL_TTFS, (
+        f"Unexpected TTF set: {sorted(set(ttf_files))} != {sorted(CANONICAL_TTFS)}"
+    )
+
+    expected: dict[str, tuple[int, str]] = {}
+    expected_ttfs: dict[str, tuple[int, str]] = {}
+    expected_meta: dict[str, tuple[str, int]] = {}
+    for entry in fonts:
+        wfile, tfile = entry["woff2"]["file"], entry["ttf"]["file"]
+        assert Path(wfile).stem == Path(tfile).stem, f"WOFF2/TTF stem mismatch: {wfile!r} vs {tfile!r}"
+        family, style, weight = entry.get("family"), entry.get("style"), entry.get("weight")
+        assert isinstance(family, str) and isinstance(style, str) and type(weight) is int, (
+            f"Invalid metadata for {wfile!r}: {(family, style, weight)!r}"
+        )
+        key = (family, style, weight)
+        assert key in CANONICAL_FONTS, f"Unexpected font metadata for {wfile!r}: {key!r}"
+        assert CANONICAL_FONTS[key] == (wfile, tfile), (
+            f"Font metadata/file mismatch for {key!r}: {(wfile, tfile)!r} != {CANONICAL_FONTS[key]!r}"
+        )
+        wbytes, wsha = entry["woff2"].get("bytes"), entry["woff2"].get("sha256")
+        tbytes, tsha = entry["ttf"].get("bytes"), entry["ttf"].get("sha256")
+        assert type(wbytes) is int and wbytes > 0, (
+            f"Invalid WOFF2 manifest byte count for {wfile!r}: {wbytes!r}"
+        )
+        assert isinstance(wsha, str) and SHA256_HEX_RE.fullmatch(wsha), (
+            f"Invalid WOFF2 manifest sha256 for {wfile!r}"
+        )
+        assert type(tbytes) is int and tbytes > 0, (
+            f"Invalid TTF manifest byte count for {tfile!r}: {tbytes!r}"
+        )
+        assert isinstance(tsha, str) and SHA256_HEX_RE.fullmatch(tsha), (
+            f"Invalid TTF manifest sha256 for {tfile!r}"
+        )
+        expected[wfile] = (wbytes, wsha)
+        expected_ttfs[tfile] = (tbytes, tsha)
+        expected_meta[wfile] = (family, weight)
+
+    _assert_exact_dir(root, Path("src/main/resources/static/fonts"), CANONICAL_WOFF2 | {"caliber-duo.css"})
+    _assert_exact_dir(root, Path("assets/brand/fonts"), CANONICAL_TTFS)
+
+    duo_css_path = root / "src/main/resources/static/fonts/caliber-duo.css"
+    duo_css = duo_css_path.read_text(encoding="utf-8")
+    refs = verify_caliber_duo_css(duo_css, expected_meta)
+
+    for ref in refs:
+        p = root / "src/main/resources/static/fonts" / ref
+        assert p.is_file(), f"Missing font referenced by caliber-duo.css: {p}"
+        data = p.read_bytes()
+        assert len(data) >= 12, f"{ref}: truncated WOFF2 header len={len(data)}"
+        sig, _flavor, length = struct.unpack(">4s4sI", data[:12])
+        assert sig == b"wOF2", f"{ref}: invalid WOFF2 signature {sig!r}"
+        assert len(data) == length, f"{ref}: truncated WOFF2 len={len(data)} hdr={length}"
+        exp_bytes, exp_sha = expected[ref]
+        assert len(data) == exp_bytes, f"{ref}: manifest byte mismatch"
+        assert hashlib.sha256(data).hexdigest() == exp_sha, f"{ref}: manifest sha256 mismatch"
+
+    for tname, (exp_bytes, exp_sha) in sorted(expected_ttfs.items()):
+        tp = root / "assets/brand/fonts" / tname
+        assert tp.is_file(), f"Missing TTF master: {tp}"
+        tdata = tp.read_bytes()
+        assert len(tdata) >= 12 and tdata[:4] == b"\x00\x01\x00\x00", (
+            f"{tname}: invalid TTF sfnt magic"
+        )
+        assert len(tdata) == exp_bytes, f"{tname}: manifest byte mismatch"
+        assert hashlib.sha256(tdata).hexdigest() == exp_sha, f"{tname}: manifest sha256 mismatch"
+
+    styles_rel = Path("src/main/resources/static/styles.css")
+    _assert_no_symlink_ancestors(root, styles_rel)
+    styles_path = root / styles_rel
+    assert styles_path.is_file(), f"Missing {styles_path}"
+    verify_styles_css_tokens(styles_path.read_text(encoding="utf-8"))
+
+    return (
+        f"Caliber Duo verified ({len(refs)} valid WOFF2 font(s), "
+        f"{len(expected_ttfs)} TTF master(s), 2 mirrored lockup SVGs)."
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = list(sys.argv[1:] if argv is None else argv)
+    root = Path(args[0]) if args else Path(".")
+    print(verify_repo(root))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
