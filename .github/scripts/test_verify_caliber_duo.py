@@ -89,6 +89,12 @@ class CssLexerAndParserTests(unittest.TestCase):
                 with self.assertRaises(vcd.CssSyntaxError):
                     vcd.tokenize_css(bad)
 
+    def test_ascii_only_case_folding(self) -> None:
+        self.assertEqual(vcd._ascii_lower("FONT-FACE"), "font-face")
+        # U+212A (Kelvin sign) folds to 'k' under Unicode .lower(), but NOT ASCII-only folding
+        self.assertNotEqual(vcd._ascii_lower("dar\u212a"), "dark")
+        self.assertEqual(vcd._ascii_lower("DARK"), "dark")
+
     def test_rejects_nesting_depth_bomb(self) -> None:
         css = "(" * 80 + ")" * 80
         with self.assertRaises(vcd.CssSyntaxError):
@@ -164,8 +170,22 @@ class CaliberDuoCssPositiveTests(unittest.TestCase):
                 '--caliber-lockup-gap-ratio: 0.35;\n'
                 '  --doc-at: "@font-face";\n'
                 '  --doc-comment: "/* not a comment */ */";\n'
-                '  --doc-url: "url(\'./evil.woff2\') src(\'./evil.woff2\') -moz-image-set(\'x\')";'
+                '  --doc-url: "url(\'./evil.woff2\') src(\'./evil.woff2\') image(\'./x.png\') -moz-image-set(\'x\')";'
             ),
+        )
+        refs = vcd.verify_caliber_duo_css(css, EXPECTED_META)
+        self.assertEqual(sorted(refs), EXPECTED_SORTED_REFS)
+
+    def test_root_selector_with_inline_comment_accepted(self) -> None:
+        # Per CSS Syntax L3 §4.3.2 & Selectors L4, comments are discarded without injecting whitespace
+        css = LIVE_DUO_CSS.replace(":root", ":/*c*/root")
+        refs = vcd.verify_caliber_duo_css(css, EXPECTED_META)
+        self.assertEqual(sorted(refs), EXPECTED_SORTED_REFS)
+
+    def test_multi_ident_unquoted_fallback_family_accepted(self) -> None:
+        css = LIVE_DUO_CSS.replace(
+            "'Caliber Display', 'Roboto Slab'",
+            "'Caliber Display', Roboto Slab",
         )
         refs = vcd.verify_caliber_duo_css(css, EXPECTED_META)
         self.assertEqual(sorted(refs), EXPECTED_SORTED_REFS)
@@ -300,6 +320,9 @@ class CaliberDuoCssNegativeTests(unittest.TestCase):
                 "url('./CaliberDisplay-Bold.woff2')",
                 'src("./CaliberDisplay-Bold.woff2")',
             ),
+            "image_func_in_root": LIVE_DUO_CSS + '\n:root { --bg: image("./x.png"); }',
+            "image_func_uppercase_in_root": LIVE_DUO_CSS + "\n:root { --bg: IMAGE('./x.png'); }",
+            "nested_image_func_in_root": LIVE_DUO_CSS + "\n:root { --bg: cross-fade(image('./x.png')); }",
             "stray_url_in_root": LIVE_DUO_CSS + "\n:root { --bg: url('./CaliberDisplay-Bold.woff2'); }",
             "nested_url_in_root_func": LIVE_DUO_CSS + "\n:root { --bg: cross-fade(url('./x.png')); }",
             "url_space_paren_in_root": LIVE_DUO_CSS + "\n:root { --bg: url ('./x.png'); }",
@@ -328,6 +351,30 @@ class CaliberDuoCssNegativeTests(unittest.TestCase):
             "root_var_indirection": LIVE_DUO_CSS.replace(
                 "--caliber-font-display: 'Caliber Display', 'Roboto Slab', -apple-system, BlinkMacSystemFont, sans-serif;",
                 "--caliber-font-display: var(--evil);",
+            ),
+            "root_multi_string_fallback": LIVE_DUO_CSS.replace(
+                "'Caliber Display', 'Roboto Slab'",
+                "'Caliber Display', 'a' 'b'",
+            ),
+            "root_string_then_ident_fallback": LIVE_DUO_CSS.replace(
+                "'Caliber Display', 'Roboto Slab'",
+                "'Caliber Display', 'a' sans-serif",
+            ),
+            "root_ident_then_string_fallback": LIVE_DUO_CSS.replace(
+                "'Caliber Display', 'Roboto Slab'",
+                "'Caliber Display', sans-serif 'a'",
+            ),
+            "root_empty_string_fallback": LIVE_DUO_CSS.replace(
+                "'Caliber Display', 'Roboto Slab'",
+                "'Caliber Display', ''",
+            ),
+            "root_css_wide_initial_fallback": LIVE_DUO_CSS.replace(
+                "'Caliber Display', 'Roboto Slab'",
+                "'Caliber Display', initial",
+            ),
+            "root_css_wide_revert_layer_fallback": LIVE_DUO_CSS.replace(
+                "'Caliber Display', 'Roboto Slab'",
+                "'Caliber Display', REVERT-LAYER",
             ),
             "root_duplicate_display_override": (
                 LIVE_DUO_CSS + "\n:root { --caliber-font-display: 'Evil', sans-serif; }\n"
@@ -415,6 +462,212 @@ class StylesCssTokenTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             vcd.verify_styles_css_tokens(css)
 
+    def test_prelude_only_var_ref_not_counted(self) -> None:
+        payloads = {
+            "qualified_rule_prelude_is": (
+                ":is(var(--caliber-font-display)) { color: red; }\n"
+                "body { font-family: var(--caliber-font-text); }\n"
+            ),
+            "qualified_rule_prelude_attr": (
+                "div[data-x=var(--caliber-font-display)] { color: red; }\n"
+                "body { font-family: var(--caliber-font-text); }\n"
+            ),
+            "at_supports_prelude": (
+                "@supports (font-family: var(--caliber-font-display)) {\n"
+                "  body { font-family: var(--caliber-font-text); }\n"
+                "}\n"
+            ),
+        }
+        for label, css in payloads.items():
+            with self.subTest(case=label):
+                with self.assertRaises(AssertionError):
+                    vcd.verify_styles_css_tokens(css)
+
+    def test_shadowing_caliber_font_vars_rejected(self) -> None:
+        base = (
+            "h1 { font-family: var(--caliber-font-display); }\n"
+            "body { font-family: var(--caliber-font-text); }\n"
+        )
+        payloads = {
+            "root_shadow_display": base + ":root { --caliber-font-display: 'Evil', sans-serif; }\n",
+            "root_shadow_text": base + ":root { --caliber-font-text: 'Evil', sans-serif; }\n",
+            "class_shadow_display": base + ".card { --caliber-font-display: 'Evil'; }\n",
+            "media_shadow_text": base + "@media (prefers-color-scheme: dark) { :root { --caliber-font-text: 'Evil'; } }\n",
+            "nested_shadow_display": base + "body { & .inner { --caliber-font-display: 'Evil'; } }\n",
+            "at_property_redeclare": base + '@property --caliber-font-display { syntax: "*"; inherits: true; initial-value: "Evil"; }\n',
+        }
+        for label, css in payloads.items():
+            with self.subTest(case=label):
+                with self.assertRaises(vcd.CssSyntaxError):
+                    vcd.verify_styles_css_tokens(css)
+
+
+class StylesCssDarkModeAndContractTests(unittest.TestCase):
+    """AST-based tests for styles.css dark-mode palette & frozen course CSS contract."""
+
+    def test_live_styles_css_dark_mode_and_contract_pass(self) -> None:
+        styles = (REPO_ROOT / "src/main/resources/static/styles.css").read_text(encoding="utf-8")
+        self.assertEqual(vcd.verify_styles_css_dark_mode(styles), [])
+        vcd.verify_styles_css_contract(styles)
+
+    def test_string_with_comment_open_does_not_desync_dark_mode_or_contract(self) -> None:
+        valid_with_slash_star_string = (
+            ':root { --note: "/* not a comment"; --accent-hover: #00335C; }\n'
+            '@media (prefers-color-scheme: dark) { :root { --accent-hover: #005596; --doc: "#00335C"; /* #00335C */ } }\n'
+            '.btn:hover { background: var(--accent-hover); }\n'
+            './*c*/product-card { min-height: 380px; }\n'
+            '.product-card .product-desc { min-height: 40px; }\n'
+            '.cart-item, .order-row, .order-row-id, .order-row-status, .order-row-total { display: flex; }\n'
+        )
+        self.assertEqual(vcd.verify_styles_css_dark_mode(valid_with_slash_star_string), [])
+        vcd.verify_styles_css_contract(valid_with_slash_star_string)
+
+        # String containing '/*' must NOT hide forbidden #00335C or bad min-height override
+        evil_dark = (
+            ':root { --note: "/*"; }\n'
+            '@media (prefers-color-scheme: dark) { :root { --accent-hover: #00335C; } }\n'
+            '.btn:hover { background: var(--accent-hover); }\n'
+        )
+        violations = vcd.verify_styles_css_dark_mode(evil_dark)
+        self.assertTrue(any("#00335C" in v for v in violations))
+        self.assertTrue(any("--accent-hover" in v for v in violations))
+
+        evil_card = (
+            ':root { --note: "/*"; }\n'
+            '@media (prefers-color-scheme: dark) { :root { --bg: #0F172A; } }\n'
+            '.product-card { min-height: 380px; }\n'
+            '.product-card { min-height: 200px; }\n'
+            '.cart-item, .order-row, .order-row-id, .order-row-status, .order-row-total { display: flex; }\n'
+        )
+        with self.assertRaisesRegex(AssertionError, "min-height override"):
+            vcd.verify_styles_css_contract(evil_card)
+
+    def test_dark_mode_negative_cases(self) -> None:
+        cases = {
+            "missing_override": (
+                ":root { --accent-hover: #00335C; }\n"
+                "@media (prefers-color-scheme: dark) { :root { --bg: #0F172A; } }\n"
+                ".btn:hover { background: var(--accent-hover); }\n"
+            ),
+            "override_in_non_root": (
+                ":root { --accent-hover: #00335C; }\n"
+                "@media (prefers-color-scheme: dark) { .unused { --accent-hover: #005596; } }\n"
+                ".btn:hover { background: var(--accent-hover); }\n"
+            ),
+            "kelvin_sign_dark_not_ascii": (
+                ":root { --accent-hover: #00335C; }\n"
+                "@media (prefers-color-scheme: dar\u212a) { :root { --accent-hover: #005596; } }\n"
+                ".btn:hover { background: var(--accent-hover); }\n"
+            ),
+            "hex8_00335cff_in_dark": (
+                "@media (prefers-color-scheme: dark) { .x { color: #00335cff; } }\n"
+            ),
+            "nested_dark_00335c": (
+                ".x { @media (prefers-color-scheme: dark) { color: #00335C; } }\n"
+            ),
+            "rgb_00335c_in_dark_accent": (
+                ":root { --accent-hover: #00335C; }\n"
+                "@media (prefers-color-scheme: dark) { :root { --accent-hover: rgb(0, 51, 92); } }\n"
+                ".btn:hover { background: var(--accent-hover); }\n"
+            ),
+            "rgba_00335c_in_dark": (
+                "@media (prefers-color-scheme: dark) { .x { color: rgba(0, 51, 92, 0.9); } }\n"
+            ),
+            "rgb_percent_00335c_in_dark": (
+                "@media (prefers-color-scheme: dark) { .x { color: rgb(0% 20% 36.08% / 1); } }\n"
+            ),
+            "conditional_supports_dark_override": (
+                ":root { --accent-hover: #00335C; }\n"
+                "@media (prefers-color-scheme: dark) { @supports (display: nope) { :root { --accent-hover: #005596; } } }\n"
+                ".btn:hover { background: var(--accent-hover); }\n"
+            ),
+            "layered_dark_override": (
+                ":root { --accent-hover: #00335C; }\n"
+                "@media (prefers-color-scheme: dark) { @layer low { :root { --accent-hover: #005596; } } }\n"
+                ".btn:hover { background: var(--accent-hover); }\n"
+            ),
+            "keyframes_dark_override": (
+                ":root { --accent-hover: #00335C; }\n"
+                "@media (prefers-color-scheme: dark) { @keyframes unused { :root { --accent-hover: #005596; } } }\n"
+                ".btn:hover { background: var(--accent-hover); }\n"
+            ),
+            "nested_media_not_all_in_dark_root": (
+                ":root { --accent-hover: #00335C; }\n"
+                "@media (prefers-color-scheme: dark) { :root { @media not all { --accent-hover: #005596; } } }\n"
+                ".btn:hover { background: var(--accent-hover); }\n"
+            ),
+            "outer_media_not_all_wrapping_dark": (
+                ":root { --accent-hover: #00335C; }\n"
+                "@media not all { @media (prefers-color-scheme: dark) { :root { --accent-hover: #005596; } } }\n"
+                ".btn:hover { background: var(--accent-hover); }\n"
+            ),
+        }
+        for label, css in cases.items():
+            with self.subTest(case=label):
+                self.assertTrue(vcd.verify_styles_css_dark_mode(css), f"Expected violation for {label}")
+
+    def test_contract_negative_cases(self) -> None:
+        base = (
+            "@media (prefers-color-scheme: dark) { :root { --bg: #0F172A; } }\n"
+            ".product-card { min-height: 380px; }\n"
+            ".cart-item, .order-row, .order-row-id, .order-row-status, .order-row-total { display: flex; }\n"
+        )
+        cases = {
+            "missing_min_height": base.replace("min-height: 380px;", "padding: 8px;"),
+            "min_height_only_in_media": (
+                "@media (prefers-color-scheme: dark) { .product-card { min-height: 380px; } }\n"
+                ".cart-item, .order-row, .order-row-id, .order-row-status, .order-row-total { display: flex; }\n"
+            ),
+            "media_override_min_height": base + "@media (max-width: 640px) { .product-card { min-height: 240px; } }\n",
+            "nested_media_override_min_height": base.replace(
+                ".product-card { min-height: 380px; }",
+                ".product-card { min-height: 380px; @media (max-width: 640px) { min-height: 240px; } }",
+            ),
+            "nested_amp_hover_override": base.replace(
+                ".product-card { min-height: 380px; }",
+                ".product-card { min-height: 380px; &:hover { min-height: 240px; } }",
+            ),
+            "is_wrapper_override_min_height": base + ":is(.product-card) { min-height: 200px; }\n",
+            "where_wrapper_override_min_height": base + ":where(.product-card) { min-height: 200px !important; }\n",
+            "nested_is_amp_override": base.replace(
+                ".product-card { min-height: 380px; }",
+                ".product-card { min-height: 380px; :is(&) { min-height: 200px; } }",
+            ),
+            "nested_where_amp_override": base.replace(
+                ".product-card { min-height: 380px; }",
+                ".product-card { min-height: 380px; :where(&) { min-height: 200px !important; } }",
+            ),
+            "min_block_size_override": base.replace(
+                ".product-card { min-height: 380px; }",
+                ".product-card { min-height: 380px; min-block-size: 200px; }",
+            ),
+            "missing_dark_media": base.replace("@media (prefers-color-scheme: dark)", "@media (max-width: 520px)"),
+            "empty_dark_media": base.replace(
+                "@media (prefers-color-scheme: dark) { :root { --bg: #0F172A; } }",
+                "@media (prefers-color-scheme: dark) {}",
+            ),
+            "unreachable_nested_dark_media": base.replace(
+                "@media (prefers-color-scheme: dark) { :root { --bg: #0F172A; } }",
+                "@media not all { @media (prefers-color-scheme: dark) { :root { --bg: #0F172A; } } }",
+            ),
+            "style_nested_dark_media_only": base.replace(
+                "@media (prefers-color-scheme: dark) { :root { --bg: #0F172A; } }",
+                ".unused { @media (prefers-color-scheme: dark) { color: red; } }",
+            ),
+            "kelvin_dark_media_rejected": base.replace("prefers-color-scheme: dark", "prefers-color-scheme: dar\u212a"),
+            "keyframes_fake_selectors": (
+                "@media (prefers-color-scheme: dark) { :root { --bg: #0F172A; } }\n"
+                ".product-card { min-height: 380px; }\n"
+                "@keyframes fake { .cart-item, .order-row, .order-row-id, .order-row-status, .order-row-total { display: flex; } }\n"
+            ),
+            "missing_cart_item_prefix_only": base.replace(".cart-item,", ".cart-item-info,"),
+            "missing_order_row_total": base.replace(", .order-row-total", ""),
+        }
+        for label, css in cases.items():
+            with self.subTest(case=label):
+                with self.assertRaises(AssertionError):
+                    vcd.verify_styles_css_contract(css)
+
 
 class FullRepoVerificationTests(unittest.TestCase):
     """End-to-end fixture tests for manifest, symlinks, lockups, and font binaries."""
@@ -446,7 +699,7 @@ class FullRepoVerificationTests(unittest.TestCase):
                             vcd.verify_repo(root)
 
     def test_invalid_sha256_rejected_upfront(self) -> None:
-        for bad_sha in ("not-hex", "a" * 63, "A" * 64, 12345):
+        for bad_sha in ("not-hex", "a" * 63, "A" * 64, "a" * 64 + "\n", 12345):
             with self.subTest(sha=bad_sha):
                 with tempfile.TemporaryDirectory() as tmp:
                     root = _copy_fixture_repo(Path(tmp))
@@ -480,17 +733,22 @@ class FullRepoVerificationTests(unittest.TestCase):
                 vcd.verify_repo(root)
 
     def test_truncated_woff2_and_bad_ttf_magic(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = _copy_fixture_repo(Path(tmp))
-            wp = root / "src/main/resources/static/fonts/CaliberDisplay-Bold.woff2"
-            wp.write_bytes(b"wOF2\x00")
-            with self.assertRaisesRegex(AssertionError, "truncated WOFF2 header"):
-                vcd.verify_repo(root)
+        for bad_hdr in (
+            b"wOF2\x00",
+            struct.pack(">4s4sI", b"wOF2", b"\x00\x01\x00\x00", 47) + b"\x00" * 35,
+        ):
+            with self.subTest(header_len=len(bad_hdr)):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = _copy_fixture_repo(Path(tmp))
+                    wp = root / "src/main/resources/static/fonts/CaliberDisplay-Bold.woff2"
+                    wp.write_bytes(bad_hdr)
+                    with self.assertRaisesRegex(AssertionError, "truncated WOFF2 header"):
+                        vcd.verify_repo(root)
 
         with tempfile.TemporaryDirectory() as tmp:
             root = _copy_fixture_repo(Path(tmp))
             wp = root / "src/main/resources/static/fonts/CaliberDisplay-Bold.woff2"
-            wp.write_bytes(struct.pack(">4s4sI", b"wOF2", b"\x00\x01\x00\x00", 9999) + b"\x00" * 16)
+            wp.write_bytes(struct.pack(">4s4sI", b"wOF2", b"\x00\x01\x00\x00", 9999) + b"\x00" * 36)
             with self.assertRaisesRegex(AssertionError, "truncated WOFF2 len"):
                 vcd.verify_repo(root)
 
@@ -502,14 +760,25 @@ class FullRepoVerificationTests(unittest.TestCase):
                 vcd.verify_repo(root)
 
     def test_symlink_rejection(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            root = _copy_fixture_repo(Path(tmp))
-            target = root / "src/main/resources/static/styles.css"
-            real_copy = root / "styles_real.css"
-            shutil.move(str(target), str(real_copy))
-            os.symlink(real_copy, target)
-            with self.assertRaisesRegex(AssertionError, "Unexpected symlink"):
-                vcd.verify_repo(root)
+        symlink_targets = (
+            ("styles_css", "src/main/resources/static/styles.css"),
+            ("manifest_json", "assets/brand/caliber-duo-font-manifest.json"),
+            ("static_fonts_dir", "src/main/resources/static/fonts"),
+            ("brand_fonts_dir", "assets/brand/fonts"),
+            ("brand_ancestor_dir", "assets/brand"),
+            ("lockup_svg", "assets/brand/automatest-lockup-light.svg"),
+            ("woff2_font_file", "src/main/resources/static/fonts/CaliberDisplay-Bold.woff2"),
+        )
+        for label, rel_target in symlink_targets:
+            with self.subTest(case=label):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = _copy_fixture_repo(Path(tmp))
+                    target = root / rel_target
+                    real_copy = root / f"real_{label}"
+                    shutil.move(str(target), str(real_copy))
+                    os.symlink(real_copy, target)
+                    with self.assertRaisesRegex(AssertionError, "Unexpected symlink"):
+                        vcd.verify_repo(root)
 
     def test_extra_font_file_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

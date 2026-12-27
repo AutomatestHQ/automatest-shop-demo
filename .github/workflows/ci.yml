@@ -28,10 +28,13 @@ jobs:
 
       - name: Verify Caliber v2.0 zero-leak brand palette
         run: |
-          python3 - <<'EOF'
+          python3 -B - <<'EOF'
           import re
           import sys
           from pathlib import Path
+
+          sys.path.insert(0, ".github/scripts")
+          from verify_caliber_duo import verify_styles_css_dark_mode
 
           text_exts = {".java", ".html", ".css", ".js", ".svg", ".xml", ".properties", ".txt", ".md"}
           banned_hexes = [
@@ -80,24 +83,7 @@ jobs:
                           violations.append(f"{path}:{lineno}: forbidden rgb {m.group(0)!r}")
 
           css = Path("src/main/resources/static/styles.css").read_text(encoding="utf-8")
-          css_nc = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
-          dark_accent_override = False
-          for m in re.finditer(r"@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)\s*\{", css_nc):
-              depth = 1
-              idx = m.end()
-              while idx < len(css_nc) and depth > 0:
-                  if css_nc[idx] == "{":
-                      depth += 1
-                  elif css_nc[idx] == "}":
-                      depth -= 1
-                  idx += 1
-              dark_block = css_nc[m.end():idx - 1]
-              if re.search(r"#00335C\b", dark_block, re.IGNORECASE):
-                  violations.append("styles.css: forbidden #00335C inside dark-mode block")
-              if re.search(r"--accent-hover\s*:", dark_block):
-                  dark_accent_override = True
-          if re.search(r"var\(\s*--accent-hover\s*\)", css_nc) and not dark_accent_override:
-              violations.append("styles.css: dark-mode must override --accent-hover away from #00335C")
+          violations.extend(verify_styles_css_dark_mode(css))
 
           if violations:
               print("\n".join(violations), file=sys.stderr)
@@ -107,14 +93,16 @@ jobs:
 
       - name: Verify frozen course DOM selectors, routes, and localStorage contract
         run: |
-          python3 - <<'EOF'
-          import re
+          python3 -B - <<'EOF'
+          import sys
           from pathlib import Path
+
+          sys.path.insert(0, ".github/scripts")
+          from verify_caliber_duo import verify_styles_css_contract
 
           html = Path("src/main/resources/static/index.html").read_text(encoding="utf-8")
           js = Path("src/main/resources/static/app.js").read_text(encoding="utf-8")
           css = Path("src/main/resources/static/styles.css").read_text(encoding="utf-8")
-          css_nc = re.sub(r"/\*.*?\*/", "", css, flags=re.S)
           server = Path("src/main/java/org/automatest/shop/ShopDemoServer.java").read_text(encoding="utf-8")
 
           required_html = [
@@ -200,15 +188,7 @@ jobs:
           for marker in required_js:
               assert marker in js, f"Missing JS contract marker: {marker}"
 
-          card_blocks = re.findall(r"\.product-card\s*\{([^}]*)\}", css_nc)
-          assert any(re.search(r"min-height:\s*380px\s*(?:;|$)", b) for b in card_blocks), \
-              "Missing min-height: 380px on .product-card"
-          for b in card_blocks:
-              for mh in re.findall(r"min-height\s*:\s*([^;]+)", b):
-                  assert mh.strip() == "380px", f"Unexpected .product-card min-height override: {mh}"
-
-          for pat in [r"@media\s*\(\s*prefers-color-scheme\s*:\s*dark\s*\)", r"\.cart-item(?![-\w])", r"\.order-row(?![-\w])", r"\.order-row-id(?![-\w])", r"\.order-row-status(?![-\w])", r"\.order-row-total(?![-\w])"]:
-              assert re.search(pat, css_nc), f"Missing CSS contract selector: {pat}"
+          verify_styles_css_contract(css)
 
           for route in ['"/health", "/healthz"', '"/", "/index.html"', '"/styles.css"', '"/app.js"', '"/favicon.ico", "/favicon.svg"', '"/fonts/caliber-duo.css"', '"/automatest-lockup-light.svg"', '"/automatest-lockup-dark.svg"']:
               assert route in server, f"Missing server route: {route}"

@@ -35,6 +35,39 @@ REQUIRED_ROOT_FONT_VARS: dict[str, str] = {
 SHA256_HEX_RE = re.compile(r"[0-9a-f]{64}")
 CANONICAL_URL_RE = re.compile(r"\./([A-Za-z0-9._-]+)")
 MAX_PARSE_DEPTH = 64
+WOFF2_HEADER_BYTES = 48
+_ASCII_LOWER_TABLE = str.maketrans(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZ",
+    "abcdefghijklmnopqrstuvwxyz",
+)
+_RULE_LIST_AT_RULES = frozenset(
+    {
+        "media",
+        "supports",
+        "container",
+        "layer",
+        "document",
+    }
+)
+_KEYFRAMES_AT_RULES = frozenset({"keyframes", "-webkit-keyframes"})
+_MATCHING_SELECTOR_FUNCS = frozenset(
+    {"is", "where", "matches", "-webkit-any", "-moz-any"}
+)
+_CSS_WIDE_FONT_KEYWORDS = frozenset(
+    {"initial", "inherit", "unset", "revert", "revert-layer", "default"}
+)
+REQUIRED_STYLES_CONTRACT_CLASSES = (
+    "cart-item",
+    "order-row",
+    "order-row-id",
+    "order-row-status",
+    "order-row-total",
+)
+
+
+def _ascii_lower(text: str) -> str:
+    """ASCII-only case-folding per W3C CSS Syntax Level 3 §4.2."""
+    return text.translate(_ASCII_LOWER_TABLE)
 
 
 class CssSyntaxError(AssertionError):
@@ -328,7 +361,7 @@ def tokenize_css(css: str) -> list[Token]:
             name, i = _consume_ident(css, i)
             if i < n and css[i] == "(":
                 i += 1
-                if name.lower() == "url":
+                if _ascii_lower(name) == "url":
                     k = i
                     while k < n and _is_ws(css[k]):
                         k += 1
@@ -540,7 +573,7 @@ def _scan_disallowed_constructs(
     """Recursively reject forbidden resource functions, stray url(), and 'url (' patterns."""
     non_ws = _strip_ws(values)
     for idx, item in enumerate(non_ws):
-        if isinstance(item, Token) and item.kind == "IDENT" and item.value.lower() == "url":
+        if isinstance(item, Token) and item.kind == "IDENT" and _ascii_lower(item.value) == "url":
             if idx + 1 < len(non_ws) and isinstance(non_ws[idx + 1], SimpleBlock) and non_ws[idx + 1].token == "(":
                 raise CssSyntaxError("Disallowed whitespace or comment before '(' in CSS url()")
 
@@ -549,11 +582,11 @@ def _scan_disallowed_constructs(
             if item.kind == "URL" and id(item) not in allowed_url_ids:
                 raise CssSyntaxError(f"Disallowed CSS url({item.value!r}) outside @font-face src")
         elif isinstance(item, FunctionBlock):
-            fname = item.name.lower()
+            fname = _ascii_lower(item.name)
             if fname == "image-set" or fname.endswith("-image-set"):
                 raise CssSyntaxError(f"Disallowed {item.name}() in caliber-duo.css")
-            if fname == "src":
-                raise CssSyntaxError("Disallowed CSS src() function in caliber-duo.css")
+            if fname in ("src", "image"):
+                raise CssSyntaxError(f"Disallowed CSS {item.name}() function in caliber-duo.css")
             if fname == "url" and id(item) not in allowed_url_ids:
                 raise CssSyntaxError("Disallowed CSS url() outside @font-face src")
             _scan_disallowed_constructs(item.values, allowed_url_ids)
@@ -564,7 +597,7 @@ def _scan_disallowed_constructs(
 def _extract_canonical_url(cv: ComponentValue) -> str:
     if isinstance(cv, Token) and cv.kind == "URL":
         raw = cv.value
-    elif isinstance(cv, FunctionBlock) and cv.name.lower() == "url":
+    elif isinstance(cv, FunctionBlock) and _ascii_lower(cv.name) == "url":
         args = _strip_ws(cv.values)
         if len(args) != 1 or not isinstance(args[0], Token) or args[0].kind != "STRING":
             raise CssSyntaxError("Malformed quoted CSS url() in @font-face src")
@@ -585,14 +618,14 @@ def _validate_font_face_src(val_tokens: Sequence[ComponentValue]) -> tuple[str, 
     url_cv, fmt_cv = items
     ref = _extract_canonical_url(url_cv)
 
-    if not isinstance(fmt_cv, FunctionBlock) or fmt_cv.name.lower() != "format":
+    if not isinstance(fmt_cv, FunctionBlock) or _ascii_lower(fmt_cv.name) != "format":
         raise CssSyntaxError("Disallowed @font-face src: missing format('woff2')")
     fmt_args = _strip_ws(fmt_cv.values)
     if (
         len(fmt_args) != 1
         or not isinstance(fmt_args[0], Token)
         or fmt_args[0].kind != "STRING"
-        or fmt_args[0].value.lower() != "woff2"
+        or _ascii_lower(fmt_args[0].value) != "woff2"
     ):
         raise CssSyntaxError("Disallowed @font-face src format(): expected 'woff2' or \"woff2\"")
     return ref, url_cv
@@ -607,7 +640,7 @@ def _has_important_flag(values: Sequence[ComponentValue]) -> bool:
         and non_ws[-2].value == "!"
         and isinstance(non_ws[-1], Token)
         and non_ws[-1].kind == "IDENT"
-        and non_ws[-1].value.lower() == "important"
+        and _ascii_lower(non_ws[-1].value) == "important"
     )
 
 
@@ -634,8 +667,18 @@ def _validate_font_stack(prop_name: str, expected_primary: str, val_tokens: Sequ
     for seg in segments[1:]:
         if not seg:
             raise CssSyntaxError(f"Empty fallback entry in :root {prop_name}")
-        if not all(isinstance(t, Token) and t.kind in ("STRING", "IDENT") for t in seg):
-            raise CssSyntaxError(f"Disallowed token in :root {prop_name} fallback stack")
+        is_single_string = (
+            len(seg) == 1
+            and isinstance(seg[0], Token)
+            and seg[0].kind == "STRING"
+            and seg[0].value != ""
+        )
+        is_ident_seq = all(isinstance(t, Token) and t.kind == "IDENT" for t in seg)
+        if is_ident_seq and len(seg) == 1 and isinstance(seg[0], Token):
+            if _ascii_lower(seg[0].value) in _CSS_WIDE_FONT_KEYWORDS:
+                raise CssSyntaxError(f"Disallowed CSS-wide keyword {seg[0].value!r} in :root {prop_name}")
+        if not (is_single_string or is_ident_seq):
+            raise CssSyntaxError(f"Invalid fallback family in :root {prop_name}")
 
 
 def _is_root_selector(prelude: Sequence[ComponentValue]) -> bool:
@@ -646,7 +689,7 @@ def _is_root_selector(prelude: Sequence[ComponentValue]) -> bool:
         and trimmed[0].kind == "COLON"
         and isinstance(trimmed[1], Token)
         and trimmed[1].kind == "IDENT"
-        and trimmed[1].value.lower() == "root"
+        and _ascii_lower(trimmed[1].value) == "root"
     )
 
 
@@ -664,7 +707,7 @@ def verify_caliber_duo_css(
 
     for rule in rules:
         if isinstance(rule, AtRule):
-            if rule.name.lower() != "font-face":
+            if _ascii_lower(rule.name) != "font-face":
                 raise CssSyntaxError(f"Disallowed CSS at-rule @{rule.name} in caliber-duo.css")
             if _strip_ws(rule.prelude):
                 raise CssSyntaxError("Malformed @font-face rule: unexpected prelude before '{'")
@@ -674,7 +717,7 @@ def verify_caliber_duo_css(
             decls = _split_declarations(rule.block, "@font-face")
             props: dict[str, list[ComponentValue]] = {}
             for raw_name, val in decls:
-                prop = raw_name.lower()
+                prop = _ascii_lower(raw_name)
                 if prop in props:
                     raise CssSyntaxError(f"Duplicate @font-face descriptor {prop!r}")
                 props[prop] = val
@@ -710,7 +753,7 @@ def verify_caliber_duo_css(
                 len(style_vals) != 1
                 or not isinstance(style_vals[0], Token)
                 or style_vals[0].kind != "IDENT"
-                or style_vals[0].value.lower() != "normal"
+                or _ascii_lower(style_vals[0].value) != "normal"
             ):
                 raise CssSyntaxError(f"{ref}: font-style must be 'normal'")
 
@@ -719,7 +762,7 @@ def verify_caliber_duo_css(
                 len(disp_vals) != 1
                 or not isinstance(disp_vals[0], Token)
                 or disp_vals[0].kind != "IDENT"
-                or disp_vals[0].value.lower() != "swap"
+                or _ascii_lower(disp_vals[0].value) != "swap"
             ):
                 raise CssSyntaxError(f"{ref}: font-display must be 'swap'")
 
@@ -757,10 +800,147 @@ def verify_caliber_duo_css(
     return ff_refs
 
 
+def _parse_rule_list(values: Sequence[ComponentValue]) -> list[Rule]:
+    """Parse a CSS rule list (e.g. body of @media, @supports, @layer)."""
+    rules: list[Rule] = []
+    i = 0
+    n = len(values)
+    while i < n:
+        item = values[i]
+        if isinstance(item, Token) and item.kind == "WHITESPACE":
+            i += 1
+            continue
+        if isinstance(item, Token) and item.kind == "SEMICOLON":
+            raise CssSyntaxError("Unexpected stray ';' in rule list")
+        if isinstance(item, Token) and item.kind == "AT_KEYWORD":
+            at_name = item.value
+            i += 1
+            prelude: list[ComponentValue] = []
+            while i < n:
+                cur = values[i]
+                if isinstance(cur, Token) and cur.kind == "SEMICOLON":
+                    i += 1
+                    rules.append(AtRule(at_name, tuple(prelude), None))
+                    break
+                if isinstance(cur, SimpleBlock) and cur.token == "{":
+                    i += 1
+                    rules.append(AtRule(at_name, tuple(prelude), cur))
+                    break
+                prelude.append(cur)
+                i += 1
+            else:
+                raise CssSyntaxError(f"Unterminated nested @{at_name} rule")
+            continue
+
+        prelude = []
+        while i < n:
+            cur = values[i]
+            if isinstance(cur, SimpleBlock) and cur.token == "{":
+                i += 1
+                if not _strip_ws(prelude):
+                    raise CssSyntaxError("Empty qualified rule selector before '{'")
+                rules.append(QualifiedRule(tuple(prelude), cur))
+                break
+            prelude.append(cur)
+            i += 1
+        else:
+            raise CssSyntaxError("Unterminated nested qualified rule (missing '{')")
+    return rules
+
+
+def _parse_decl_and_nested_rules(
+    block: SimpleBlock, context: str
+) -> tuple[list[tuple[str, list[ComponentValue]]], list[Rule]]:
+    """Parse a style block containing declarations and optional CSS Nesting rules."""
+    decls: list[tuple[str, list[ComponentValue]]] = []
+    nested_rules: list[Rule] = []
+    values = block.values
+    i = 0
+    n = len(values)
+
+    def _emit_decl(raw: list[ComponentValue]) -> None:
+        trimmed = _trim_ws(raw)
+        if not trimmed:
+            return
+        colon_idx = next(
+            (idx for idx, it in enumerate(trimmed) if isinstance(it, Token) and it.kind == "COLON"),
+            None,
+        )
+        if colon_idx is None:
+            raise CssSyntaxError(f"Malformed declaration missing ':' in {context}")
+        name_part = _strip_ws(trimmed[:colon_idx])
+        if len(name_part) != 1 or not isinstance(name_part[0], Token) or name_part[0].kind != "IDENT":
+            raise CssSyntaxError(f"Malformed property name in {context}")
+        val_part = _trim_ws(trimmed[colon_idx + 1 :])
+        if not val_part:
+            raise CssSyntaxError(f"Empty declaration value for {name_part[0].value!r} in {context}")
+        decls.append((name_part[0].value, val_part))
+
+    while i < n:
+        item = values[i]
+        if isinstance(item, Token) and item.kind in ("WHITESPACE", "SEMICOLON"):
+            i += 1
+            continue
+        if isinstance(item, Token) and item.kind == "AT_KEYWORD":
+            at_name = item.value
+            i += 1
+            prelude: list[ComponentValue] = []
+            while i < n:
+                cur = values[i]
+                if isinstance(cur, Token) and cur.kind == "SEMICOLON":
+                    i += 1
+                    nested_rules.append(AtRule(at_name, tuple(prelude), None))
+                    break
+                if isinstance(cur, SimpleBlock) and cur.token == "{":
+                    i += 1
+                    nested_rules.append(AtRule(at_name, tuple(prelude), cur))
+                    break
+                prelude.append(cur)
+                i += 1
+            else:
+                raise CssSyntaxError(f"Unterminated nested @{at_name} rule in {context}")
+            continue
+
+        buf: list[ComponentValue] = []
+        while i < n:
+            cur = values[i]
+            if isinstance(cur, Token) and cur.kind == "SEMICOLON":
+                i += 1
+                _emit_decl(buf)
+                buf = []
+                break
+            if isinstance(cur, SimpleBlock) and cur.token == "{":
+                non_ws = _strip_ws(buf)
+                is_custom_prop_val = (
+                    len(non_ws) >= 2
+                    and isinstance(non_ws[0], Token)
+                    and non_ws[0].kind == "IDENT"
+                    and non_ws[0].value.startswith("--")
+                    and isinstance(non_ws[1], Token)
+                    and non_ws[1].kind == "COLON"
+                )
+                if is_custom_prop_val:
+                    buf.append(cur)
+                    i += 1
+                    continue
+                i += 1
+                if not non_ws:
+                    raise CssSyntaxError(f"Empty nested rule selector before '{{' in {context}")
+                nested_rules.append(QualifiedRule(tuple(buf), cur))
+                buf = []
+                break
+            buf.append(cur)
+            i += 1
+        if buf:
+            _emit_decl(buf)
+
+    return decls, nested_rules
+
+
 def _collect_var_refs(values: Iterable[ComponentValue], found: set[str]) -> None:
     for item in values:
         if isinstance(item, FunctionBlock):
-            if item.name.lower() == "var":
+            if _ascii_lower(item.name) == "var":
                 non_ws = _strip_ws(item.values)
                 if (
                     non_ws
@@ -778,17 +958,409 @@ def _collect_var_refs(values: Iterable[ComponentValue], found: set[str]) -> None
             _collect_var_refs(item.values, found)
 
 
+def _is_dark_media_feature(cv: ComponentValue) -> bool:
+    if not (isinstance(cv, SimpleBlock) and cv.token == "("):
+        return False
+    non_ws = _strip_ws(cv.values)
+    return (
+        len(non_ws) == 3
+        and isinstance(non_ws[0], Token)
+        and non_ws[0].kind == "IDENT"
+        and _ascii_lower(non_ws[0].value) == "prefers-color-scheme"
+        and isinstance(non_ws[1], Token)
+        and non_ws[1].kind == "COLON"
+        and isinstance(non_ws[2], Token)
+        and non_ws[2].kind == "IDENT"
+        and _ascii_lower(non_ws[2].value) == "dark"
+    )
+
+
+def _is_exact_dark_media(rule: AtRule) -> bool:
+    if _ascii_lower(rule.name) != "media" or rule.block is None:
+        return False
+    non_ws = _strip_ws(rule.prelude)
+    return len(non_ws) == 1 and _is_dark_media_feature(non_ws[0])
+
+
+def _prelude_has_dark_media(values: Sequence[ComponentValue]) -> bool:
+    for item in values:
+        if _is_dark_media_feature(item):
+            return True
+        if isinstance(item, SimpleBlock) and _prelude_has_dark_media(item.values):
+            return True
+    return False
+
+
+def _parse_rgb_channel(tok: ComponentValue) -> int | None:
+    if not isinstance(tok, Token):
+        return None
+    if tok.kind == "PERCENTAGE":
+        val = float(tok.value) * 2.55
+    elif tok.kind == "NUMBER":
+        val = float(tok.value)
+    else:
+        return None
+    return max(0, min(255, round(val)))
+
+
+def _contains_forbidden_color(
+    values: Sequence[ComponentValue],
+    hex6_lower: str,
+    rgb_triple: tuple[int, int, int],
+) -> bool:
+    for item in values:
+        if isinstance(item, Token) and item.kind == "HASH":
+            hv = _ascii_lower(item.value)
+            if hv == hex6_lower or (len(hv) == 8 and hv.startswith(hex6_lower)):
+                return True
+        elif isinstance(item, FunctionBlock):
+            if _ascii_lower(item.name) in ("rgb", "rgba"):
+                args = [
+                    v
+                    for v in _strip_ws(item.values)
+                    if not (
+                        isinstance(v, Token)
+                        and (v.kind == "COMMA" or (v.kind == "DELIM" and v.value == "/"))
+                    )
+                ]
+                if len(args) >= 3:
+                    triple = (
+                        _parse_rgb_channel(args[0]),
+                        _parse_rgb_channel(args[1]),
+                        _parse_rgb_channel(args[2]),
+                    )
+                    if triple == rgb_triple:
+                        return True
+            if _contains_forbidden_color(item.values, hex6_lower, rgb_triple):
+                return True
+        elif isinstance(item, SimpleBlock):
+            if _contains_forbidden_color(item.values, hex6_lower, rgb_triple):
+                return True
+    return False
+
+
+def _split_selector_list(prelude: Sequence[ComponentValue]) -> list[list[ComponentValue]]:
+    selectors: list[list[ComponentValue]] = []
+    cur: list[ComponentValue] = []
+    for item in prelude:
+        if isinstance(item, Token) and item.kind == "COMMA":
+            selectors.append(_trim_ws(cur))
+            cur = []
+        else:
+            cur.append(item)
+    selectors.append(_trim_ws(cur))
+    return [s for s in selectors if s]
+
+
+def _selector_classes(selector: Sequence[ComponentValue]) -> set[str]:
+    classes: set[str] = set()
+    for idx in range(len(selector) - 1):
+        a, b = selector[idx], selector[idx + 1]
+        if (
+            isinstance(a, Token)
+            and a.kind == "DELIM"
+            and a.value == "."
+            and isinstance(b, Token)
+            and b.kind == "IDENT"
+        ):
+            classes.add(b.value)
+    return classes
+
+
+def _is_exact_class_selector(selector: Sequence[ComponentValue], class_name: str) -> bool:
+    trimmed = _trim_ws(selector)
+    return (
+        len(trimmed) == 2
+        and isinstance(trimmed[0], Token)
+        and trimmed[0].kind == "DELIM"
+        and trimmed[0].value == "."
+        and isinstance(trimmed[1], Token)
+        and trimmed[1].kind == "IDENT"
+        and trimmed[1].value == class_name
+    )
+
+
+def _selector_subject(selector: Sequence[ComponentValue]) -> list[ComponentValue]:
+    trimmed = _trim_ws(selector)
+    last_sep = -1
+    for idx, item in enumerate(trimmed):
+        if isinstance(item, Token) and (
+            item.kind == "WHITESPACE"
+            or (item.kind == "DELIM" and item.value in (">", "+", "~"))
+        ):
+            last_sep = idx
+    return trimmed[last_sep + 1 :]
+
+
+def _subject_targets_product_card(
+    selector: Sequence[ComponentValue],
+    *,
+    in_product_card: bool,
+) -> bool:
+    subj = _selector_subject(selector)
+    if "product-card" in _selector_classes(subj):
+        return True
+    if in_product_card and any(
+        isinstance(t, Token) and t.kind == "DELIM" and t.value == "&"
+        for t in subj
+    ):
+        return True
+    for item in subj:
+        if isinstance(item, FunctionBlock) and _ascii_lower(item.name) in _MATCHING_SELECTOR_FUNCS:
+            for inner_sel in _split_selector_list(item.values):
+                if _subject_targets_product_card(inner_sel, in_product_card=in_product_card):
+                    return True
+    return False
+
+
+def _is_380px(val_tokens: Sequence[ComponentValue]) -> bool:
+    items = _strip_ws(val_tokens)
+    return (
+        len(items) == 1
+        and isinstance(items[0], Token)
+        and items[0].kind == "DIMENSION"
+        and items[0].value == "380"
+        and _ascii_lower(items[0].unit) == "px"
+    )
+
+
 def verify_styles_css_tokens(styles_css: str) -> set[str]:
-    """Verify styles.css references Caliber Duo font tokens in live CSS (not comments/strings)."""
+    """Verify styles.css uses Caliber Duo font tokens in declaration values without shadowing."""
     rules = parse_stylesheet(styles_css)
     var_refs: set[str] = set()
-    for rule in rules:
-        _collect_var_refs(rule.prelude, var_refs)
-        if rule.block is not None:
-            _collect_var_refs(rule.block.values, var_refs)
+
+    def _check_decls(decls: Sequence[tuple[str, list[ComponentValue]]]) -> None:
+        for prop_name, val_tokens in decls:
+            if prop_name in REQUIRED_ROOT_FONT_VARS:
+                raise CssSyntaxError(f"styles.css must not shadow {prop_name}")
+            _collect_var_refs(val_tokens, var_refs)
+
+    def _walk(rule_list: Sequence[Rule], *, in_style_rule: bool) -> None:
+        for rule in rule_list:
+            if isinstance(rule, AtRule):
+                at_name = _ascii_lower(rule.name)
+                if at_name == "property":
+                    for item in rule.prelude:
+                        if isinstance(item, Token) and item.kind == "IDENT" and item.value in REQUIRED_ROOT_FONT_VARS:
+                            raise CssSyntaxError(
+                                f"styles.css must not redeclare {item.value} via @property"
+                            )
+                if rule.block is None:
+                    continue
+                if at_name in _KEYFRAMES_AT_RULES:
+                    for stop in _parse_rule_list(rule.block.values):
+                        if stop.block is not None:
+                            stop_decls, _ = _parse_decl_and_nested_rules(stop.block, f"@{rule.name}")
+                            _check_decls(stop_decls)
+                    continue
+                if not in_style_rule and at_name in _RULE_LIST_AT_RULES:
+                    _walk(_parse_rule_list(rule.block.values), in_style_rule=False)
+                else:
+                    decls, nested = _parse_decl_and_nested_rules(rule.block, f"@{rule.name}")
+                    _check_decls(decls)
+                    _walk(nested, in_style_rule=in_style_rule)
+            else:
+                decls, nested = _parse_decl_and_nested_rules(rule.block, "style rule")
+                _check_decls(decls)
+                _walk(nested, in_style_rule=True)
+
+    _walk(rules, in_style_rule=False)
     for required_var in REQUIRED_ROOT_FONT_VARS:
         assert required_var in var_refs, f"styles.css missing var({required_var})"
     return var_refs
+
+
+def verify_styles_css_dark_mode(styles_css: str) -> list[str]:
+    """Verify dark-mode palette invariants in styles.css using the CSS Syntax L3 parser."""
+    rules = parse_stylesheet(styles_css)
+    violations: list[str] = []
+    var_refs: set[str] = set()
+    dark_accent_override = False
+    dark_hex_violation_seen = False
+
+    def _check_decls(
+        decls: Sequence[tuple[str, list[ComponentValue]]],
+        *,
+        in_dark: bool,
+        in_exact_dark_root: bool,
+    ) -> None:
+        nonlocal dark_accent_override, dark_hex_violation_seen
+        for prop_name, val_tokens in decls:
+            _collect_var_refs(val_tokens, var_refs)
+            has_forbidden_navy = _contains_forbidden_color(val_tokens, "00335c", (0, 51, 92))
+            if in_dark and has_forbidden_navy and not dark_hex_violation_seen:
+                dark_hex_violation_seen = True
+                violations.append("styles.css: forbidden #00335C inside dark-mode block")
+            if in_exact_dark_root and prop_name == "--accent-hover" and not has_forbidden_navy:
+                dark_accent_override = True
+
+    def _walk(
+        rule_list: Sequence[Rule],
+        *,
+        is_top_level: bool,
+        in_style_rule: bool,
+        in_dark: bool,
+        in_exact_dark: bool,
+        in_top_level_root: bool,
+    ) -> None:
+        for rule in rule_list:
+            if isinstance(rule, AtRule):
+                at_name = _ascii_lower(rule.name)
+                if rule.block is None:
+                    continue
+                if at_name in _KEYFRAMES_AT_RULES:
+                    for stop in _parse_rule_list(rule.block.values):
+                        if stop.block is not None:
+                            stop_decls, _ = _parse_decl_and_nested_rules(stop.block, f"@{rule.name}")
+                            _check_decls(stop_decls, in_dark=in_dark, in_exact_dark_root=False)
+                    continue
+                is_dark_at = at_name == "media" and _prelude_has_dark_media(rule.prelude)
+                is_exact_dark_at = _is_exact_dark_media(rule)
+                next_dark = in_dark or is_dark_at
+                if not in_style_rule and at_name in _RULE_LIST_AT_RULES:
+                    _walk(
+                        _parse_rule_list(rule.block.values),
+                        is_top_level=False,
+                        in_style_rule=False,
+                        in_dark=next_dark,
+                        in_exact_dark=is_top_level and is_exact_dark_at,
+                        in_top_level_root=False,
+                    )
+                else:
+                    decls, nested = _parse_decl_and_nested_rules(rule.block, f"@{rule.name}")
+                    _check_decls(
+                        decls,
+                        in_dark=next_dark,
+                        in_exact_dark_root=in_top_level_root and is_exact_dark_at,
+                    )
+                    _walk(
+                        nested,
+                        is_top_level=False,
+                        in_style_rule=in_style_rule,
+                        in_dark=next_dark,
+                        in_exact_dark=False,
+                        in_top_level_root=False,
+                    )
+            else:
+                is_root = _is_root_selector(rule.prelude)
+                decls, nested = _parse_decl_and_nested_rules(rule.block, "style rule")
+                _check_decls(
+                    decls,
+                    in_dark=in_dark,
+                    in_exact_dark_root=in_exact_dark and is_root,
+                )
+                _walk(
+                    nested,
+                    is_top_level=False,
+                    in_style_rule=True,
+                    in_dark=in_dark,
+                    in_exact_dark=False,
+                    in_top_level_root=is_top_level and is_root,
+                )
+
+    _walk(
+        rules,
+        is_top_level=True,
+        in_style_rule=False,
+        in_dark=False,
+        in_exact_dark=False,
+        in_top_level_root=False,
+    )
+    if "--accent-hover" in var_refs and not dark_accent_override:
+        violations.append("styles.css: dark-mode must override --accent-hover away from #00335C")
+    return violations
+
+
+def verify_styles_css_contract(styles_css: str) -> None:
+    """Verify frozen course CSS selectors and .product-card min-height contract via CSS L3 AST."""
+    rules = parse_stylesheet(styles_css)
+    has_product_card_min_height = False
+    has_dark_media = False
+    found_classes: set[str] = set()
+
+    def _check_product_card_decls(
+        decls: Sequence[tuple[str, list[ComponentValue]]],
+        *,
+        allow_base_satisfaction: bool,
+    ) -> None:
+        nonlocal has_product_card_min_height
+        for prop_name, val_tokens in decls:
+            prop_lower = _ascii_lower(prop_name)
+            if prop_lower in ("min-height", "min-block-size"):
+                if not _is_380px(val_tokens):
+                    raise AssertionError(
+                        f"Unexpected .product-card {prop_lower} override: {val_tokens!r}"
+                    )
+                if prop_lower == "min-height" and allow_base_satisfaction:
+                    has_product_card_min_height = True
+
+    def _walk(
+        rule_list: Sequence[Rule],
+        *,
+        is_top_level: bool,
+        in_style_rule: bool,
+        in_product_card: bool,
+    ) -> None:
+        nonlocal has_dark_media
+        for rule in rule_list:
+            if isinstance(rule, AtRule):
+                at_name = _ascii_lower(rule.name)
+                if rule.block is None:
+                    continue
+                if at_name in _KEYFRAMES_AT_RULES:
+                    # Validate syntax of keyframe blocks without registering selectors or contracts.
+                    for stop in _parse_rule_list(rule.block.values):
+                        if stop.block is not None:
+                            _parse_decl_and_nested_rules(stop.block, f"@{rule.name}")
+                    continue
+                if not in_style_rule and at_name in _RULE_LIST_AT_RULES:
+                    nested_rules = _parse_rule_list(rule.block.values)
+                    if is_top_level and _is_exact_dark_media(rule) and nested_rules:
+                        has_dark_media = True
+                    _walk(
+                        nested_rules,
+                        is_top_level=False,
+                        in_style_rule=False,
+                        in_product_card=False,
+                    )
+                else:
+                    decls, nested = _parse_decl_and_nested_rules(rule.block, f"@{rule.name}")
+                    if in_product_card:
+                        _check_product_card_decls(decls, allow_base_satisfaction=False)
+                    _walk(
+                        nested,
+                        is_top_level=False,
+                        in_style_rule=in_style_rule,
+                        in_product_card=in_product_card,
+                    )
+            else:
+                sels = _split_selector_list(rule.prelude)
+                for sel in sels:
+                    found_classes.update(_selector_classes(sel))
+                exact_card = any(_is_exact_class_selector(sel, "product-card") for sel in sels)
+                targets_card = any(
+                    _subject_targets_product_card(sel, in_product_card=in_product_card)
+                    for sel in sels
+                )
+                decls, nested = _parse_decl_and_nested_rules(rule.block, "style rule")
+                if targets_card:
+                    _check_product_card_decls(
+                        decls,
+                        allow_base_satisfaction=is_top_level and exact_card,
+                    )
+                _walk(
+                    nested,
+                    is_top_level=False,
+                    in_style_rule=True,
+                    in_product_card=targets_card,
+                )
+
+    _walk(rules, is_top_level=True, in_style_rule=False, in_product_card=False)
+
+    assert has_product_card_min_height, "Missing min-height: 380px on .product-card"
+    assert has_dark_media, "Missing CSS contract @media (prefers-color-scheme: dark)"
+    for cls in REQUIRED_STYLES_CONTRACT_CLASSES:
+        assert cls in found_classes, f"Missing CSS contract selector: .{cls}"
 
 
 def _assert_no_symlink_ancestors(root: Path, rel_path: Path) -> None:
@@ -940,7 +1512,7 @@ def verify_repo(root: Path = Path(".")) -> str:
         p = root / "src/main/resources/static/fonts" / ref
         assert p.is_file(), f"Missing font referenced by caliber-duo.css: {p}"
         data = p.read_bytes()
-        assert len(data) >= 12, f"{ref}: truncated WOFF2 header len={len(data)}"
+        assert len(data) >= WOFF2_HEADER_BYTES, f"{ref}: truncated WOFF2 header len={len(data)}"
         sig, _flavor, length = struct.unpack(">4s4sI", data[:12])
         assert sig == b"wOF2", f"{ref}: invalid WOFF2 signature {sig!r}"
         assert len(data) == length, f"{ref}: truncated WOFF2 len={len(data)} hdr={length}"
