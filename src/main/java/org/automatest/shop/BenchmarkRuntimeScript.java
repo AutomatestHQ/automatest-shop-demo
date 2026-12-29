@@ -241,7 +241,7 @@ final class BenchmarkRuntimeScript {
                             if(idDone.has(el)){continue;}
                             idDone.add(el);
                             var oldId=el.getAttribute("id");
-                            if(oldId&&oldId.slice(-(S.length+1))!=="-"+S){
+                            if(oldId&&oldId!=="transient-fault-alert"&&oldId.slice(-(S.length+1))!=="-"+S){
                               var nextId=oldId+"-"+S;
                               el.setAttribute("id",nextId);
                               renamedIds[oldId]=nextId;
@@ -274,7 +274,7 @@ final class BenchmarkRuntimeScript {
                             if(tidDone.has(el)){continue;}
                             tidDone.add(el);
                             var oldTid=el.getAttribute("data-testid");
-                            if(oldTid&&oldTid.slice(-(S.length+1))!=="-"+S){
+                            if(oldTid&&oldTid!=="transient-fault-alert"&&oldTid.slice(-(S.length+1))!=="-"+S){
                               el.setAttribute("data-testid",oldTid+"-"+S);
                             }
                           }

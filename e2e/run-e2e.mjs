@@ -56,7 +56,7 @@ async function startServer(extraArgs = []) {
   const port = await getFreePort();
   const proc = spawn("java", ["-jar", JAR_PATH, "--port", String(port), ...extraArgs], {
     cwd: REPO_ROOT,
-    stdio: ["ignore", "pipe", "pipe"]
+    stdio: ["ignore", "ignore", "pipe"]
   });
 
   let stderr = "";
@@ -623,7 +623,7 @@ async function runBenchmarkDeterminismSuite(browser, defaultBaseUrl) {
   const chaosServer = await startServer([
     "--benchmark-preset=full-chaos",
     "--benchmark-dom-latency-ms=20",
-    "--benchmark-fault-rate=50",
+    "--benchmark-fault-rate=60",
     "--benchmark-negative-oracle=D6",
     "--benchmark-seed=42"
   ]);
@@ -674,14 +674,24 @@ async function runBenchmarkDeterminismSuite(browser, defaultBaseUrl) {
 
       const placeOrderBtn = page.locator('button[id^="place-order-btn-"]');
       assert.strictEqual((await placeOrderBtn.textContent()).trim(), "Submit Order");
+      let confirmedChaos = false;
+      let sawTransientAlert = false;
       for (let i = 0; i < 10; i++) {
         await placeOrderBtn.click();
-        const confirmed = await page.evaluate(() => {
+        confirmedChaos = await page.evaluate(() => {
           const sec = document.querySelector('section[id^="order-confirmation-"]');
           return Boolean(sec && !sec.classList.contains("hidden"));
         });
-        if (confirmed) break;
+        if (confirmedChaos) break;
+        const alertVisible = await page.evaluate(() => {
+          const el = document.getElementById("transient-fault-alert");
+          return Boolean(el && !el.classList.contains("hidden"));
+        });
+        assert.ok(alertVisible, "Full-chaos checkout fault must display unmutated #transient-fault-alert");
+        sawTransientAlert = true;
       }
+      assert.ok(confirmedChaos, "Full-chaos checkout must eventually confirm after deterministic retries");
+      assert.ok(sawTransientAlert, "Full-chaos 60% fault rate with seed=42 should trigger at least one transient alert");
       const d6Total = (await page.locator('[id^="order-total-"]').textContent()).trim();
       assert.strictEqual(d6Total, "$89.00", "D6 negative oracle must subtract first item unit price ($238 -> $89)");
       collector.assertClean("Full-chaos + D6 browser journey");
@@ -698,15 +708,18 @@ async function runBenchmarkDeterminismSuite(browser, defaultBaseUrl) {
 async function main() {
   const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined;
   const browser = await chromium.launch({ headless: true, executablePath });
-  const defaultServer = await startServer();
+  let defaultServer = null;
 
   try {
+    defaultServer = await startServer();
     await runCaliberUxSuite(browser, defaultServer.baseUrl);
     await runFullJourneySuite(browser, defaultServer.baseUrl);
     await runBenchmarkDeterminismSuite(browser, defaultServer.baseUrl);
     console.log("ALL PLAYWRIGHT E2E SUITES PASSED (0 console/page/network errors).");
   } finally {
-    await defaultServer.stop();
+    if (defaultServer) {
+      await defaultServer.stop();
+    }
     await browser.close();
   }
 }

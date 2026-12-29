@@ -279,7 +279,7 @@ public record BenchmarkConfig(
         if (preset != Preset.NONE) {
             appendQueryParam(sb, QUERY_PRESET, preset.slug());
         }
-        if (mutationProfile != MutationProfile.NONE && mutationProfile != preset.defaultProfile()) {
+        if (mutationProfile != preset.defaultProfile()) {
             appendQueryParam(sb, QUERY_PROFILE, mutationProfile.code());
         }
         if (negativeOracle != NegativeOracle.NONE) {
@@ -399,7 +399,16 @@ public record BenchmarkConfig(
                 continue;
             }
             int eq = pair.indexOf('=');
-            String key = URLDecoder.decode(eq >= 0 ? pair.substring(0, eq) : pair, StandardCharsets.UTF_8);
+            String rawKey = eq >= 0 ? pair.substring(0, eq) : pair;
+            String key;
+            try {
+                key = URLDecoder.decode(rawKey, StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException ex) {
+                if (rawKey.startsWith("bench_")) {
+                    throw new IllegalArgumentException("Malformed percent-encoding in query parameter key", ex);
+                }
+                continue;
+            }
             if (!key.startsWith("bench_")) {
                 continue;
             }
@@ -409,7 +418,12 @@ public record BenchmarkConfig(
             if (eq < 0) {
                 throw new IllegalArgumentException("Missing value for query parameter: " + key);
             }
-            String value = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
+            String value;
+            try {
+                value = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException ex) {
+                throw new IllegalArgumentException("Malformed percent-encoding for query parameter: " + key, ex);
+            }
             if (params.put(key, requireNonBlank(value, key)) != null) {
                 throw new IllegalArgumentException("Duplicate benchmark query parameter: " + key);
             }
@@ -594,14 +608,30 @@ public record BenchmarkConfig(
         return raw.trim();
     }
 
-    private static String jsonString(String value) {
-        return "\"" + value
-                .replace("\\", "\\\\")
-                .replace("\"", "\\\"")
-                .replace("\n", "\\n")
-                .replace("\r", "\\r")
-                .replace("\t", "\\t")
-                + "\"";
+    static String jsonString(String value) {
+        StringBuilder sb = new StringBuilder(value.length() + 2);
+        sb.append('"');
+        for (int i = 0; i < value.length(); i++) {
+            char c = value.charAt(i);
+            switch (c) {
+                case '\\' -> sb.append("\\\\");
+                case '"' -> sb.append("\\\"");
+                case '\b' -> sb.append("\\b");
+                case '\f' -> sb.append("\\f");
+                case '\n' -> sb.append("\\n");
+                case '\r' -> sb.append("\\r");
+                case '\t' -> sb.append("\\t");
+                default -> {
+                    if (c < 0x20) {
+                        sb.append(String.format(Locale.ROOT, "\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
+                }
+            }
+        }
+        sb.append('"');
+        return sb.toString();
     }
 
     /**

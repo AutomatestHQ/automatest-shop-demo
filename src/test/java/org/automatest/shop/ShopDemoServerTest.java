@@ -699,9 +699,64 @@ class ShopDemoServerTest {
             assertEquals(seqRun1, seqRun2, "Identical seed must repeat exact probe fault/delay sequence after reset");
             assertTrue(seqRun1.stream().anyMatch(s -> s.startsWith("503:")), "50% fault rate with seed=42 should produce at least one 503 in 6 probes");
             assertTrue(seqRun1.stream().anyMatch(s -> s.startsWith("200:")), "50% fault rate with seed=42 should produce at least one 200 in 6 probes");
+
+            // HEAD /__benchmark/probe must NOT advance probeSequence
+            client.send(
+                    HttpRequest.newBuilder(URI.create(bUrl + "/__benchmark/reset"))
+                            .POST(HttpRequest.BodyPublishers.noBody())
+                            .build(),
+                    HttpResponse.BodyHandlers.discarding()
+            );
+            HttpResponse<Void> headProbe = client.send(
+                    HttpRequest.newBuilder(URI.create(bUrl + "/__benchmark/probe"))
+                            .method("HEAD", HttpRequest.BodyPublishers.noBody())
+                            .build(),
+                    HttpResponse.BodyHandlers.discarding()
+            );
+            assertTrue(headProbe.statusCode() == 200 || headProbe.statusCode() == 503);
+            HttpResponse<String> firstAfterHead = client.send(
+                    HttpRequest.newBuilder(URI.create(bUrl + "/__benchmark/probe")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertTrue(firstAfterHead.body().contains("\"seq\":0"), "HEAD probe must not increment probe sequence");
         } finally {
             benchServer.stop(0);
         }
+
+        // Canonical query preserves explicit bench_profile=none override on preset with default D5
+        BenchmarkConfig noneOverride = BenchmarkConfig.parseQuery(
+                "bench_preset=locator-shift&bench_profile=none&bench_oracle=D6&bench_seed=42"
+        );
+        assertEquals(MutationProfile.NONE, noneOverride.mutationProfile());
+        String canonical = noneOverride.toCanonicalQuery();
+        assertTrue(canonical.contains("bench_profile=none"), "toCanonicalQuery must preserve explicit none override: " + canonical);
+        BenchmarkConfig roundTripped = BenchmarkConfig.parseQuery(canonical);
+        assertEquals(MutationProfile.NONE, roundTripped.mutationProfile());
+        assertEquals(NegativeOracle.D6, roundTripped.negativeOracle());
+
+        // Duplicates, signed +1, and control-char JSON escaping over HTTP
+        for (String badPath : List.of(
+                "/__benchmark/seed-state?preset=empty&preset=student-cart",
+                "/__benchmark/probe?bench_fault_rate=50&seq=+1",
+                "/__benchmark/probe?bench_fault_rate=50&seq=%2B1",
+                "/__benchmark/probe?bench_fault_rate=50&seq=1&seq=2",
+                "/?bench_profile=bad%0Aline"
+        )) {
+            HttpResponse<String> badResp = client.send(
+                    HttpRequest.newBuilder(URI.create(baseUrl + badPath)).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(400, badResp.statusCode(), "Expected 400 for " + badPath);
+            assertFalse(badResp.body().contains("\n"), "Error JSON must escape control chars: " + badResp.body());
+        }
+
+        // Direct malformed percent-encoding unit checks (fail closed on target/bench params, ignore unrelated params)
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkConfig.parseQuery("bench_profile=%ZZ"));
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkConfig.parseQuery("bench_%ZZ=1"));
+        assertThrows(IllegalArgumentException.class, () -> ShopDemoServer.extractQueryParam("preset=%ZZ", "preset"));
+        assertThrows(IllegalArgumentException.class, () -> ShopDemoServer.extractQueryParam("seq=%ZZ", "seq"));
+        assertEquals(null, BenchmarkConfig.parseQuery("utm=%ZZ"));
+        assertEquals(null, ShopDemoServer.extractQueryParam("utm=%ZZ", "preset"));
     }
 
     private static byte[] loadClasspathBytes(String path) throws Exception {

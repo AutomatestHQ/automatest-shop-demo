@@ -355,18 +355,23 @@ public final class ShopDemoServer {
         }
 
         long seq;
-        String rawSeq = extractQueryParam(rawQuery, "seq");
+        String rawSeq;
+        try {
+            rawSeq = extractQueryParam(rawQuery, "seq");
+        } catch (IllegalArgumentException ex) {
+            sendBadRequest(exchange, method, ex.getMessage());
+            return;
+        }
         if (rawSeq != null) {
-            try {
-                seq = Long.parseLong(rawSeq.trim());
-                if (seq < 0) {
-                    sendBadRequest(exchange, method, "seq must be >= 0");
-                    return;
-                }
-            } catch (NumberFormatException ex) {
-                sendBadRequest(exchange, method, "Invalid seq parameter");
+            seq = parseStrictNonNegativeLong(rawSeq);
+            if (seq < 0) {
+                sendBadRequest(exchange, method, "Invalid seq parameter (expected non-negative integer)");
                 return;
             }
+        } else if (queryConfig != null) {
+            seq = 0L;
+        } else if ("HEAD".equalsIgnoreCase(method)) {
+            seq = probeSequence.get();
         } else {
             seq = probeSequence.getAndIncrement();
         }
@@ -391,7 +396,13 @@ public final class ShopDemoServer {
     }
 
     private void handleSeedState(HttpExchange exchange, String method, String rawQuery) throws IOException {
-        String preset = extractQueryParam(rawQuery, "preset");
+        String preset;
+        try {
+            preset = extractQueryParam(rawQuery, "preset");
+        } catch (IllegalArgumentException ex) {
+            sendBadRequest(exchange, method, ex.getMessage());
+            return;
+        }
         if (preset == null || preset.isBlank()) {
             preset = "empty";
         } else {
@@ -437,21 +448,55 @@ public final class ShopDemoServer {
                 json.getBytes(StandardCharsets.UTF_8), method);
     }
 
-    private static String extractQueryParam(String rawQuery, String targetKey) {
+    static String extractQueryParam(String rawQuery, String targetKey) {
         if (rawQuery == null || rawQuery.isBlank()) {
             return null;
         }
+        String found = null;
         for (String pair : rawQuery.split("&")) {
             if (pair.isEmpty()) {
                 continue;
             }
             int eq = pair.indexOf('=');
-            String key = URLDecoder.decode(eq >= 0 ? pair.substring(0, eq) : pair, StandardCharsets.UTF_8);
+            String rawKey = eq >= 0 ? pair.substring(0, eq) : pair;
+            String key;
+            try {
+                key = URLDecoder.decode(rawKey, StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException ex) {
+                continue;
+            }
             if (targetKey.equals(key)) {
-                return eq >= 0 ? URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8) : "";
+                if (found != null) {
+                    throw new IllegalArgumentException("Duplicate query parameter: " + targetKey);
+                }
+                if (eq < 0) {
+                    throw new IllegalArgumentException("Missing value for query parameter: " + targetKey);
+                }
+                try {
+                    found = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
+                } catch (IllegalArgumentException ex) {
+                    throw new IllegalArgumentException("Malformed percent-encoding for query parameter: " + targetKey, ex);
+                }
             }
         }
-        return null;
+        return found;
+    }
+
+    private static long parseStrictNonNegativeLong(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return -1L;
+        }
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1L;
+            }
+        }
+        try {
+            return Long.parseLong(raw);
+        } catch (NumberFormatException ex) {
+            return -1L;
+        }
     }
 
     private static byte[] injectRuntimeScript(byte[] rawIndexHtml, String scriptSrc) {
@@ -489,15 +534,15 @@ public final class ShopDemoServer {
     }
 
     private void sendBadRequest(HttpExchange exchange, String method, String message) throws IOException {
-        String safe = (message == null ? "Bad Request" : message).replace("\\", "\\\\").replace("\"", "\\\"");
+        String safe = BenchmarkConfig.jsonString(message == null ? "Bad Request" : message);
         sendBytes(exchange, 400, "application/json; charset=utf-8",
-                ("{\"error\":\"" + safe + "\"}").getBytes(StandardCharsets.UTF_8), method);
+                ("{\"error\":" + safe + "}").getBytes(StandardCharsets.UTF_8), method);
     }
 
     private void sendConflict(HttpExchange exchange, String method, String message) throws IOException {
-        String safe = (message == null ? "Conflict" : message).replace("\\", "\\\\").replace("\"", "\\\"");
+        String safe = BenchmarkConfig.jsonString(message == null ? "Conflict" : message);
         sendBytes(exchange, 409, "application/json; charset=utf-8",
-                ("{\"error\":\"" + safe + "\"}").getBytes(StandardCharsets.UTF_8), method);
+                ("{\"error\":" + safe + "}").getBytes(StandardCharsets.UTF_8), method);
     }
 
     private void sendBytes(
