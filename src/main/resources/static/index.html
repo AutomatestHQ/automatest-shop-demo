@@ -91,13 +91,19 @@
             <p>Deterministic 12-item catalog for locator, filter, scroll, and cart assertions.</p>
           </div>
           <div class="catalog-controls">
-            <input id="search-input" data-testid="search-input" type="text" placeholder="Search gear..." aria-label="Search gear">
-            <select id="category-filter" data-testid="category-filter" aria-label="Filter by category">
-              <option value="all">All Categories</option>
-              <option value="peripherals">Peripherals</option>
-              <option value="displays">Displays</option>
-              <option value="ergonomics">Ergonomics</option>
-            </select>
+            <div class="form-field catalog-field">
+              <label for="search-input">Search Catalog</label>
+              <input id="search-input" data-testid="search-input" type="text" placeholder="Search gear..." aria-label="Search gear">
+            </div>
+            <div class="form-field catalog-field">
+              <label for="category-filter">Category</label>
+              <select id="category-filter" data-testid="category-filter" aria-label="Filter by category">
+                <option value="all">All Categories</option>
+                <option value="peripherals">Peripherals</option>
+                <option value="displays">Displays</option>
+                <option value="ergonomics">Ergonomics</option>
+              </select>
+            </div>
           </div>
         </div>
 

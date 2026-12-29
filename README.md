@@ -101,12 +101,41 @@ Benchmark profiles are **strictly OFF by default** so zero-flag student startup 
 
 | CLI Flag | Env Var | JVM Property | Allowed Values | Default |
 | --- | --- | --- | --- | --- |
+| `--benchmark-preset` | `BENCHMARK_PRESET` | `benchmark.preset` | `none`, `instant`, `slow-dom`, `flaky-api`, `locator-shift`, `full-chaos` | `none` |
 | `--benchmark-mutation-profile` | `BENCHMARK_MUTATION_PROFILE` | `benchmark.mutation.profile` | `none`, `D1`, `D2`, `D3`, `D4`, `D5` | `none` |
 | `--benchmark-negative-oracle` | `BENCHMARK_NEGATIVE_ORACLE` | `benchmark.negative.oracle` | `none`, `D6` | `none` |
+| `--benchmark-dom-latency-ms` | `BENCHMARK_DOM_LATENCY_MS` | `benchmark.dom.latency.ms` | Integer `0..5000` (deterministic DOM render delay in ms) | `0` |
+| `--benchmark-fault-rate` | `BENCHMARK_FAULT_RATE` | `benchmark.fault.rate` | Integer `0..100` (deterministic transient fault rate %) | `0` |
 | `--benchmark-seed` | `BENCHMARK_SEED` | `benchmark.seed` | Unsigned 64-bit integer (`0..18446744073709551615`) | `42` when active |
 | `--benchmark-print-manifest` | — | — | Flag (prints JSON manifest + SHA-256 digests and exits `0`) | Off |
 
-Precedence: CLI args > JVM system properties > environment variables. Invalid profiles, invalid seeds, missing values, unknown `--benchmark-*` options, or `--benchmark-seed` without an active profile **fail closed with exit code `2`**.
+Precedence: CLI args > JVM system properties > environment variables. Explicit `--benchmark-mutation-profile`, `--benchmark-dom-latency-ms`, and `--benchmark-fault-rate` flags override the defaults implied by `--benchmark-preset`. Invalid profiles, invalid presets, out-of-range latency/fault values, invalid seeds, missing values, unknown `--benchmark-*` options, or `--benchmark-seed` without an active mode **fail closed with exit code `2`**.
+
+### Reproducible Benchmark Presets (SHAFT & Selenium WebDriver Course Runs)
+
+| Preset | Effective Mode | Use Case |
+| --- | --- | --- |
+| `instant` / `none` | `0 ms` delay, `0%` faults, unmodified DOM | Default clean student & CI baseline runs |
+| `slow-dom` | `domLatencyMs=250`, stable selectors | Testing explicit waits (`data-shop-ready="true"`) without `Thread.sleep` |
+| `flaky-api` | `faultRatePercent=35`, stable selectors | Testing deterministic retry & transient error recovery (`503` probe + checkout alert) |
+| `locator-shift` | `D5` combined locator/layout/copy shift + hydration | Evaluating self-healing locators & resilient page objects |
+| `full-chaos` | `D5` + `domLatencyMs=200` + `faultRatePercent=30` | End-to-end SHAFT / WebDriver resilience stress benchmark |
+
+### Opt-In Query Parameters & Deterministic Test Hooks
+
+When started in default zero-flag mode, tests may opt in per browser session via query parameters on `/` (invalid values fail closed with `400`; when the server is launched with locked CLI/env benchmark flags, query overrides are rejected with `409`):
+
+- `bench_preset`, `bench_profile`, `bench_oracle`, `bench_latency_ms`, `bench_fault_rate`, `bench_seed`
+- Example: `http://localhost:8080/?bench_preset=slow-dom&bench_seed=42`
+
+Safe, leak-free demo SUT synchronization & state hooks:
+
+| Endpoint | Method | Purpose |
+| --- | --- | --- |
+| `/__benchmark/ready` | `GET` | Instant readiness & reset epoch check (`{"ready":true,"stateEpoch":0}`) |
+| `/__benchmark/reset` | `POST` | Resets server probe fault sequence counter to `0` and bumps `stateEpoch` |
+| `/__benchmark/probe` | `GET` | Deterministic seeded `200`/`503` + latency probe (active mode / query only; `404` when disabled) |
+| `/__benchmark/seed-state?preset=<name>` | `GET` | Deterministic `localStorage` seed fixtures (`empty`, `student-cart`, `student-orders`, `engineer-empty`) |
 
 | Profile | Name | Effect |
 | --- | --- | --- |
@@ -121,6 +150,7 @@ When active, order IDs use a deterministic Mulberry32 PRNG and timestamps use `2
 
 ```bash
 java -jar target/automatest-shop-demo.jar --benchmark-mutation-profile=D1 --benchmark-seed=42
+java -jar target/automatest-shop-demo.jar --benchmark-preset=full-chaos --benchmark-seed=42
 java -jar target/automatest-shop-demo.jar --benchmark-negative-oracle=D6 --benchmark-print-manifest
 ```
 

@@ -12,7 +12,7 @@ permissions:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
@@ -246,6 +246,10 @@ jobs:
           check_exit2 --benchmark-mutation-profile
           check_exit2 --benchmark-print-manifest=true
           check_exit2 -Dbenchmark.mutation.profile=bad
+          check_exit2 --benchmark-preset=invalid
+          check_exit2 --benchmark-dom-latency-ms=5001
+          check_exit2 --benchmark-fault-rate=101
+          check_exit2 --benchmark-preset=instant --benchmark-seed=42
 
           java -jar "$JAR" --port 18080 >/tmp/shop.log 2>&1 &
           pid=$!
@@ -554,6 +558,13 @@ jobs:
             console.log('Node VM D1-D6 smoke passed');
           })().catch((e) => { console.error(e); process.exit(1); });
           EOF
+
+      - name: Install Playwright Chromium and run real browser E2E suite
+        run: |
+          cd e2e
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+          npm run e2e
 
   docker-smoke:
     runs-on: ubuntu-latest
