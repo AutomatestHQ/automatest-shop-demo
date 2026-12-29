@@ -7,11 +7,13 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
+import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Zero-dependency HTTP server hosting the Automatest localStorage-only shopping demo app.
@@ -23,10 +25,17 @@ public final class ShopDemoServer {
             "{\"status\":\"UP\",\"app\":\"automatest-shop-demo\",\"version\":\"1.0.0\"}";
 
     static final String RUNTIME_SCRIPT_PATH = "/__benchmark/runtime.js";
+    static final String READY_PATH = "/__benchmark/ready";
+    static final String RESET_PATH = "/__benchmark/reset";
+    static final String PROBE_PATH = "/__benchmark/probe";
+    static final String SEED_STATE_PATH = "/__benchmark/seed-state";
+
     private static final String RUNTIME_SCRIPT_TAG =
             "  <script src=\"" + RUNTIME_SCRIPT_PATH + "\"></script>\n";
 
     private final HttpServer server;
+    private final BenchmarkConfig serverConfig;
+    private final byte[] rawIndexHtmlBytes;
     private final byte[] indexHtmlBytes;
     private final byte[] stylesCssBytes;
     private final byte[] appJsBytes;
@@ -39,6 +48,8 @@ public final class ShopDemoServer {
     private final byte[] lockupLightSvgBytes;
     private final byte[] lockupDarkSvgBytes;
     private final byte[] runtimeJsBytes;
+    private final AtomicLong probeSequence = new AtomicLong(0);
+    private final AtomicLong stateEpoch = new AtomicLong(0);
 
     public ShopDemoServer(int port) throws IOException {
         this(port, BenchmarkConfig.disabled());
@@ -46,7 +57,8 @@ public final class ShopDemoServer {
 
     public ShopDemoServer(int port, BenchmarkConfig benchmarkConfig) throws IOException {
         BenchmarkConfig config = benchmarkConfig != null ? benchmarkConfig : BenchmarkConfig.disabled();
-        byte[] rawIndexHtml = loadClasspathAsset("/static/index.html");
+        this.serverConfig = config;
+        this.rawIndexHtmlBytes = loadClasspathAsset("/static/index.html");
         this.stylesCssBytes = loadClasspathAsset("/static/styles.css");
         this.appJsBytes = loadClasspathAsset("/static/app.js");
         this.faviconSvgBytes = loadClasspathAsset("/static/favicon.svg");
@@ -60,10 +72,10 @@ public final class ShopDemoServer {
 
         if (config.isActive()) {
             this.runtimeJsBytes = BenchmarkRuntimeScript.generate(config);
-            this.indexHtmlBytes = injectRuntimeScript(rawIndexHtml);
+            this.indexHtmlBytes = injectRuntimeScript(this.rawIndexHtmlBytes, RUNTIME_SCRIPT_PATH);
         } else {
             this.runtimeJsBytes = null;
-            this.indexHtmlBytes = rawIndexHtml;
+            this.indexHtmlBytes = this.rawIndexHtmlBytes;
         }
 
         this.server = HttpServer.create(new InetSocketAddress("0.0.0.0", port), 0);
@@ -150,16 +162,30 @@ public final class ShopDemoServer {
     private void handleRequest(HttpExchange exchange) throws IOException {
         try {
             String method = exchange.getRequestMethod();
-            if (!"GET".equalsIgnoreCase(method) && !"HEAD".equalsIgnoreCase(method)) {
-                sendBytes(exchange, 405, "text/plain; charset=utf-8",
-                        "Method Not Allowed".getBytes(StandardCharsets.UTF_8), method);
-                return;
-            }
-
             String path = exchange.getRequestURI().getPath();
             if (path == null || path.isEmpty()) {
                 path = "/";
             }
+
+            if (RESET_PATH.equals(path)) {
+                if (!"POST".equalsIgnoreCase(method)) {
+                    sendMethodNotAllowed(exchange, method);
+                    return;
+                }
+                probeSequence.set(0);
+                long epoch = stateEpoch.incrementAndGet();
+                String payload = "{\"reset\":true,\"stateEpoch\":" + epoch + ",\"seq\":0}";
+                sendBytes(exchange, 200, "application/json; charset=utf-8",
+                        payload.getBytes(StandardCharsets.UTF_8), method);
+                return;
+            }
+
+            if (!"GET".equalsIgnoreCase(method) && !"HEAD".equalsIgnoreCase(method)) {
+                sendMethodNotAllowed(exchange, method);
+                return;
+            }
+
+            String rawQuery = exchange.getRequestURI().getRawQuery();
 
             switch (path) {
                 case "/health", "/healthz" -> sendBytes(
@@ -169,13 +195,19 @@ public final class ShopDemoServer {
                         HEALTH_JSON.getBytes(StandardCharsets.UTF_8),
                         method
                 );
-                case "/", "/index.html" -> sendBytes(
-                        exchange,
-                        200,
-                        "text/html; charset=utf-8",
-                        indexHtmlBytes,
-                        method
-                );
+                case READY_PATH -> {
+                    String payload = "{\"ready\":true,\"stateEpoch\":" + stateEpoch.get() + "}";
+                    sendBytes(
+                            exchange,
+                            200,
+                            "application/json; charset=utf-8",
+                            payload.getBytes(StandardCharsets.UTF_8),
+                            method
+                    );
+                }
+                case SEED_STATE_PATH -> handleSeedState(exchange, method, rawQuery);
+                case PROBE_PATH -> handleProbe(exchange, method, rawQuery);
+                case "/", "/index.html" -> handleIndexHtml(exchange, method, rawQuery);
                 case "/styles.css" -> sendBytes(
                         exchange,
                         200,
@@ -190,19 +222,7 @@ public final class ShopDemoServer {
                         appJsBytes,
                         method
                 );
-                case RUNTIME_SCRIPT_PATH -> {
-                    if (runtimeJsBytes == null) {
-                        sendNotFound(exchange, method);
-                    } else {
-                        sendBytes(
-                                exchange,
-                                200,
-                                "application/javascript; charset=utf-8",
-                                runtimeJsBytes,
-                                method
-                        );
-                    }
-                }
+                case RUNTIME_SCRIPT_PATH -> handleRuntimeScript(exchange, method, rawQuery);
                 case "/favicon.ico", "/favicon.svg" -> sendBytes(
                         exchange,
                         200,
@@ -266,14 +286,230 @@ public final class ShopDemoServer {
         }
     }
 
-    private static byte[] injectRuntimeScript(byte[] rawIndexHtml) {
+    private void handleIndexHtml(HttpExchange exchange, String method, String rawQuery) throws IOException {
+        BenchmarkConfig queryConfig;
+        try {
+            queryConfig = BenchmarkConfig.parseQuery(rawQuery);
+        } catch (IllegalArgumentException ex) {
+            sendBadRequest(exchange, method, ex.getMessage());
+            return;
+        }
+        if (queryConfig == null) {
+            sendBytes(exchange, 200, "text/html; charset=utf-8", indexHtmlBytes, method);
+            return;
+        }
+        if (serverConfig.isActive()) {
+            sendConflict(exchange, method, "Server benchmark profile is locked");
+            return;
+        }
+        byte[] body = queryConfig.isActive()
+                ? injectRuntimeScript(rawIndexHtmlBytes, RUNTIME_SCRIPT_PATH + "?" + queryConfig.toCanonicalQuery())
+                : rawIndexHtmlBytes;
+        sendBytes(exchange, 200, "text/html; charset=utf-8", body, method);
+    }
+
+    private void handleRuntimeScript(HttpExchange exchange, String method, String rawQuery) throws IOException {
+        BenchmarkConfig queryConfig;
+        try {
+            queryConfig = BenchmarkConfig.parseQuery(rawQuery);
+        } catch (IllegalArgumentException ex) {
+            sendBadRequest(exchange, method, ex.getMessage());
+            return;
+        }
+        if (queryConfig != null) {
+            if (serverConfig.isActive()) {
+                sendConflict(exchange, method, "Server benchmark profile is locked");
+                return;
+            }
+            if (!queryConfig.isActive()) {
+                sendNotFound(exchange, method);
+                return;
+            }
+            byte[] script = BenchmarkRuntimeScript.generate(queryConfig);
+            sendBytes(exchange, 200, "application/javascript; charset=utf-8", script, method);
+            return;
+        }
+        if (runtimeJsBytes == null) {
+            sendNotFound(exchange, method);
+        } else {
+            sendBytes(exchange, 200, "application/javascript; charset=utf-8", runtimeJsBytes, method);
+        }
+    }
+
+    private void handleProbe(HttpExchange exchange, String method, String rawQuery) throws IOException {
+        BenchmarkConfig queryConfig;
+        try {
+            queryConfig = BenchmarkConfig.parseQuery(rawQuery);
+        } catch (IllegalArgumentException ex) {
+            sendBadRequest(exchange, method, ex.getMessage());
+            return;
+        }
+        if (queryConfig != null && serverConfig.isActive()) {
+            sendConflict(exchange, method, "Server benchmark profile is locked");
+            return;
+        }
+        BenchmarkConfig effective = queryConfig != null ? queryConfig : serverConfig;
+        if (!effective.isActive()) {
+            sendNotFound(exchange, method);
+            return;
+        }
+
+        long seq;
+        String rawSeq;
+        try {
+            rawSeq = extractQueryParam(rawQuery, "seq");
+        } catch (IllegalArgumentException ex) {
+            sendBadRequest(exchange, method, ex.getMessage());
+            return;
+        }
+        if (rawSeq != null) {
+            seq = parseStrictNonNegativeLong(rawSeq);
+            if (seq < 0) {
+                sendBadRequest(exchange, method, "Invalid seq parameter (expected non-negative integer)");
+                return;
+            }
+        } else if (queryConfig != null) {
+            seq = 0L;
+        } else if ("HEAD".equalsIgnoreCase(method)) {
+            seq = probeSequence.get();
+        } else {
+            seq = probeSequence.getAndIncrement();
+        }
+
+        BenchmarkConfig.ProbeOutcome outcome = effective.evaluateProbe(seq);
+        if (outcome.delayMs() > 0 && !"HEAD".equalsIgnoreCase(method)) {
+            try {
+                Thread.sleep(outcome.delayMs());
+            } catch (InterruptedException ex) {
+                Thread.currentThread().interrupt();
+            }
+        }
+
+        int status = outcome.transientFault() ? 503 : 200;
+        String body = "{\"ok\":" + !outcome.transientFault()
+                + ",\"transient\":" + outcome.transientFault()
+                + ",\"seq\":" + outcome.seq()
+                + ",\"delayMs\":" + outcome.delayMs()
+                + "}";
+        sendBytes(exchange, status, "application/json; charset=utf-8",
+                body.getBytes(StandardCharsets.UTF_8), method);
+    }
+
+    private void handleSeedState(HttpExchange exchange, String method, String rawQuery) throws IOException {
+        String preset;
+        try {
+            preset = extractQueryParam(rawQuery, "preset");
+        } catch (IllegalArgumentException ex) {
+            sendBadRequest(exchange, method, ex.getMessage());
+            return;
+        }
+        if (preset == null || preset.isBlank()) {
+            preset = "empty";
+        } else {
+            preset = preset.trim().toLowerCase(Locale.ROOT);
+        }
+
+        String json = switch (preset) {
+            case "empty" ->
+                    "{\"preset\":\"empty\",\"storage\":{\"automatest_user\":null,\"automatest_cart\":[],\"automatest_orders\":[]}}";
+            case "student-cart" ->
+                    "{\"preset\":\"student-cart\",\"storage\":{"
+                            + "\"automatest_user\":{\"email\":\"student@automatest.org\",\"name\":\"Automatest Student\"},"
+                            + "\"automatest_cart\":["
+                            + "{\"slug\":\"mechanical-keyboard\",\"title\":\"Automatest Tactile Mechanical Keyboard\",\"price\":149,\"qty\":1},"
+                            + "{\"slug\":\"wireless-mouse\",\"title\":\"Precision Ergonomic Wireless Mouse\",\"price\":89,\"qty\":1}"
+                            + "],"
+                            + "\"automatest_orders\":[]}}";
+            case "student-orders" ->
+                    "{\"preset\":\"student-orders\",\"storage\":{"
+                            + "\"automatest_user\":{\"email\":\"student@automatest.org\",\"name\":\"Automatest Student\"},"
+                            + "\"automatest_cart\":[],"
+                            + "\"automatest_orders\":[{"
+                            + "\"orderId\":\"ORD-DEMO0001\",\"status\":\"Confirmed\",\"total\":\"$238.00\","
+                            + "\"customerName\":\"Automatest Student\",\"address\":\"Sheikh Zayed Tech Park, Building 4\","
+                            + "\"city\":\"Giza\",\"country\":\"Egypt\","
+                            + "\"items\":[{\"slug\":\"mechanical-keyboard\",\"title\":\"Automatest Tactile Mechanical Keyboard\",\"price\":149,\"qty\":1},"
+                            + "{\"slug\":\"wireless-mouse\",\"title\":\"Precision Ergonomic Wireless Mouse\",\"price\":89,\"qty\":1}],"
+                            + "\"createdAt\":\"2026-01-01T00:00:00.000Z\"}]}}";
+            case "engineer-empty" ->
+                    "{\"preset\":\"engineer-empty\",\"storage\":{"
+                            + "\"automatest_user\":{\"email\":\"engineer@automatest.org\",\"name\":\"QA Engineer\"},"
+                            + "\"automatest_cart\":[],\"automatest_orders\":[]}}";
+            default -> null;
+        };
+
+        if (json == null) {
+            sendBadRequest(exchange, method,
+                    "Unknown state preset (expected empty|student-cart|student-orders|engineer-empty)");
+            return;
+        }
+
+        sendBytes(exchange, 200, "application/json; charset=utf-8",
+                json.getBytes(StandardCharsets.UTF_8), method);
+    }
+
+    static String extractQueryParam(String rawQuery, String targetKey) {
+        if (rawQuery == null || rawQuery.isBlank()) {
+            return null;
+        }
+        String found = null;
+        for (String pair : rawQuery.split("&")) {
+            if (pair.isEmpty()) {
+                continue;
+            }
+            int eq = pair.indexOf('=');
+            String rawKey = eq >= 0 ? pair.substring(0, eq) : pair;
+            String key;
+            try {
+                key = URLDecoder.decode(rawKey, StandardCharsets.UTF_8);
+            } catch (IllegalArgumentException ex) {
+                continue;
+            }
+            if (targetKey.equals(key)) {
+                if (found != null) {
+                    throw new IllegalArgumentException("Duplicate query parameter: " + targetKey);
+                }
+                if (eq < 0) {
+                    throw new IllegalArgumentException("Missing value for query parameter: " + targetKey);
+                }
+                try {
+                    found = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
+                } catch (IllegalArgumentException ex) {
+                    throw new IllegalArgumentException("Malformed percent-encoding for query parameter: " + targetKey, ex);
+                }
+            }
+        }
+        return found;
+    }
+
+    private static long parseStrictNonNegativeLong(String raw) {
+        if (raw == null || raw.isEmpty()) {
+            return -1L;
+        }
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c < '0' || c > '9') {
+                return -1L;
+            }
+        }
+        try {
+            return Long.parseLong(raw);
+        } catch (NumberFormatException ex) {
+            return -1L;
+        }
+    }
+
+    private static byte[] injectRuntimeScript(byte[] rawIndexHtml, String scriptSrc) {
         String html = new String(rawIndexHtml, StandardCharsets.UTF_8);
         int bodyCloseIdx = html.toLowerCase(Locale.ROOT).lastIndexOf("</body>");
         if (bodyCloseIdx < 0) {
             throw new IllegalStateException("Missing </body> marker in /static/index.html");
         }
+        String tag = RUNTIME_SCRIPT_PATH.equals(scriptSrc)
+                ? RUNTIME_SCRIPT_TAG
+                : "  <script src=\"" + scriptSrc.replace("&", "&amp;") + "\"></script>\n";
         String injected = html.substring(0, bodyCloseIdx)
-                + RUNTIME_SCRIPT_TAG
+                + tag
                 + html.substring(bodyCloseIdx);
         return injected.getBytes(StandardCharsets.UTF_8);
     }
@@ -290,6 +526,23 @@ public final class ShopDemoServer {
     private void sendNotFound(HttpExchange exchange, String method) throws IOException {
         sendBytes(exchange, 404, "text/plain; charset=utf-8",
                 "Not Found".getBytes(StandardCharsets.UTF_8), method);
+    }
+
+    private void sendMethodNotAllowed(HttpExchange exchange, String method) throws IOException {
+        sendBytes(exchange, 405, "text/plain; charset=utf-8",
+                "Method Not Allowed".getBytes(StandardCharsets.UTF_8), method);
+    }
+
+    private void sendBadRequest(HttpExchange exchange, String method, String message) throws IOException {
+        String safe = BenchmarkConfig.jsonString(message == null ? "Bad Request" : message);
+        sendBytes(exchange, 400, "application/json; charset=utf-8",
+                ("{\"error\":" + safe + "}").getBytes(StandardCharsets.UTF_8), method);
+    }
+
+    private void sendConflict(HttpExchange exchange, String method, String message) throws IOException {
+        String safe = BenchmarkConfig.jsonString(message == null ? "Conflict" : message);
+        sendBytes(exchange, 409, "application/json; charset=utf-8",
+                ("{\"error\":" + safe + "}").getBytes(StandardCharsets.UTF_8), method);
     }
 
     private void sendBytes(

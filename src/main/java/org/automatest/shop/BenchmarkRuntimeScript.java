@@ -27,8 +27,11 @@ final class BenchmarkRuntimeScript {
         boolean driftTestIds = mp == MutationProfile.D2 || mp == MutationProfile.D5;
         boolean wrapClasses = mp == MutationProfile.D3 || mp == MutationProfile.D5;
         boolean shiftCopy = mp == MutationProfile.D4 || mp == MutationProfile.D5;
-        boolean delayedHydration = mp == MutationProfile.D5;
+        boolean stickyShift = mp == MutationProfile.D5;
+        int delayMs = config.effectiveDomDelayMs();
+        boolean delayedHydration = delayMs > 0;
         boolean checkoutBug = config.negativeOracle() == NegativeOracle.D6;
+        int faultRate = config.faultRatePercent();
 
         byte[] digest = seedDigest(config.effectiveSeed());
         String suffix = HexFormat.of().formatHex(digest, 0, 3);
@@ -37,7 +40,12 @@ final class BenchmarkRuntimeScript {
                 | ((digest[6] & 0xFF) << 8)
                 | (digest[7] & 0xFF);
         long prngState = Integer.toUnsignedLong(rawState == 0 ? 0x6D2B79F5 : rawState);
-        int delayMs = delayedHydration ? deriveHydrationDelayMs(digest) : 0;
+
+        int rawFaultState = ((digest[12] & 0xFF) << 24)
+                | ((digest[13] & 0xFF) << 16)
+                | ((digest[14] & 0xFF) << 8)
+                | (digest[15] & 0xFF);
+        long faultPrngState = Integer.toUnsignedLong(rawFaultState == 0 ? 0x9E3779B9 : rawFaultState);
 
         StringBuilder js = new StringBuilder(4096);
         js.append("(function(){\n");
@@ -49,6 +57,7 @@ final class BenchmarkRuntimeScript {
         js.append("var origGrid=document.getElementById(\"product-grid\");\n");
         js.append("var origCartItems=document.getElementById(\"cart-items\");\n");
         js.append("var origOrdersList=document.getElementById(\"orders-list\");\n");
+        js.append("function setReady(ok){if(document.documentElement&&document.documentElement.dataset){document.documentElement.dataset.shopReady=ok?\"true\":\"false\";}}\n");
 
         // Deterministic Mulberry32 PRNG + fixed ISO epoch.
         js.append("""
@@ -89,6 +98,52 @@ final class BenchmarkRuntimeScript {
                 FixedDate.prototype=RealDate.prototype;
                 try{window.Date=FixedDate;}catch(_e3){}
                 """);
+
+        if (faultRate > 0) {
+            js.append("var fst=").append(faultPrngState).append(";\n");
+            js.append("var FAULT_RATE=").append(faultRate).append(";\n");
+            js.append("""
+                    function nextFaultRand(){
+                      fst=(fst+1831565813)>>>0;
+                      var t=Math.imul(fst^(fst>>>15),1|fst);
+                      t=(t+Math.imul(t^(t>>>7),61|t))^t;
+                      return((t^(t>>>14))>>>0)/4294967296;
+                    }
+                    var faultBanner=null;
+                    function setFaultAlert(visible){
+                      if(!origOrderBtn||!origOrderBtn.parentNode){return;}
+                      if(!faultBanner){
+                        faultBanner=document.createElement("div");
+                        faultBanner.setAttribute("id","transient-fault-alert");
+                        faultBanner.setAttribute("data-testid","transient-fault-alert");
+                        faultBanner.setAttribute("role","alert");
+                        faultBanner.className="login-error hidden";
+                        faultBanner.textContent="Transient checkout service error. Please retry.";
+                        origOrderBtn.parentNode.insertBefore(faultBanner,origOrderBtn);
+                      }
+                      if(visible){
+                        faultBanner.classList.remove("hidden");
+                      }else{
+                        faultBanner.classList.add("hidden");
+                      }
+                    }
+                    if(origOrderBtn&&typeof document.addEventListener==="function"){
+                      document.addEventListener("click",function(ev){
+                        var tgt=ev&&ev.target;
+                        if(tgt!==origOrderBtn&&!(origOrderBtn.contains&&origOrderBtn.contains(tgt))){return;}
+                        var roll=Math.floor(nextFaultRand()*100);
+                        if(roll<FAULT_RATE){
+                          if(typeof ev.stopImmediatePropagation==="function"){ev.stopImmediatePropagation();}
+                          if(typeof ev.stopPropagation==="function"){ev.stopPropagation();}
+                          if(typeof ev.preventDefault==="function"){ev.preventDefault();}
+                          setFaultAlert(true);
+                          return;
+                        }
+                        setFaultAlert(false);
+                      },true);
+                    }
+                    """);
+        }
 
         if (checkoutBug) {
             js.append("""
@@ -136,31 +191,40 @@ final class BenchmarkRuntimeScript {
                       };
                     }
                     if(origOrderBtn){
-                      origOrderBtn.addEventListener("click",function(){
+                      var preSubmit=function(ev){
+                        var tgt=ev&&ev.target;
+                        if(tgt&&tgt!==origOrderBtn&&!(origOrderBtn.contains&&origOrderBtn.contains(tgt))){return;}
                         activeSubmit=true;
                         lastAdjusted=null;
-                        if(typeof Promise!=="undefined"&&Promise.resolve){
-                          Promise.resolve().then(function(){activeSubmit=false;});
-                        }
-                      },true);
-                      origOrderBtn.addEventListener("click",function(){
+                      };
+                      var postSubmit=function(){
                         activeSubmit=false;
                         if(lastAdjusted!==null&&origOrderTotal){
                           origOrderTotal.textContent=lastAdjusted;
                           lastAdjusted=null;
                         }
-                      },false);
+                      };
+                      if(typeof document.addEventListener==="function"){
+                        document.addEventListener("click",preSubmit,true);
+                        document.addEventListener("click",postSubmit,false);
+                      }else{
+                        origOrderBtn.addEventListener("click",preSubmit,true);
+                      }
+                      origOrderBtn.addEventListener("click",postSubmit,false);
                     }
                     """);
         }
 
         boolean anyDomMutation = renameIds || driftTestIds || wrapClasses || shiftCopy;
-        if (anyDomMutation) {
-            js.append("function addStyle(css){var el=document.createElement(\"style\");el.textContent=css;if(document.head){document.head.appendChild(el);}}\n");
-            if (wrapClasses) {
-                js.append("addStyle(\".layout-frame{display:block;width:100%;}.layout-frame>.login-card{margin:0 auto;}.layout-frame>.product-card{height:100%;}.basket-line{display:flex;align-items:center;justify-content:space-between;gap:16px;padding:14px 16px;border-radius:var(--radius-md);background:var(--bg-page);border:1px solid var(--slate-200);}.history-entry{background:var(--surface);border:1px solid var(--slate-200);border-radius:var(--radius-md);padding:16px 20px;display:flex;align-items:center;justify-content:space-between;gap:16px;box-shadow:var(--shadow-card);}\");\n");
+        boolean needsObserverOrStyles = anyDomMutation || delayedHydration;
+        if (needsObserverOrStyles) {
+            if (wrapClasses || stickyShift) {
+                js.append("function addStyle(css){var el=document.createElement(\"style\");el.textContent=css;if(document.head){document.head.appendChild(el);}}\n");
             }
-            if (delayedHydration) {
+            if (wrapClasses) {
+                js.append("addStyle(\".layout-frame{display:block;width:100%;min-width:0;}.layout-frame>.login-card{margin:0 auto;}.layout-frame>.product-card{height:100%;}.basket-line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:16px;padding:14px 16px;border-radius:var(--radius-md);background:var(--bg-page);border:1px solid var(--slate-200);}.history-entry{background:var(--surface);border:1px solid var(--slate-200);border-radius:var(--radius-md);padding:16px 20px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:16px;box-shadow:var(--shadow-card);}\");\n");
+            }
+            if (stickyShift) {
                 js.append("addStyle(\".top-navbar{padding-top:22px;padding-bottom:22px;min-height:96px;}\");\n");
             }
 
@@ -177,7 +241,7 @@ final class BenchmarkRuntimeScript {
                             if(idDone.has(el)){continue;}
                             idDone.add(el);
                             var oldId=el.getAttribute("id");
-                            if(oldId&&oldId.slice(-(S.length+1))!=="-"+S){
+                            if(oldId&&oldId!=="transient-fault-alert"&&oldId.slice(-(S.length+1))!=="-"+S){
                               var nextId=oldId+"-"+S;
                               el.setAttribute("id",nextId);
                               renamedIds[oldId]=nextId;
@@ -210,7 +274,7 @@ final class BenchmarkRuntimeScript {
                             if(tidDone.has(el)){continue;}
                             tidDone.add(el);
                             var oldTid=el.getAttribute("data-testid");
-                            if(oldTid&&oldTid.slice(-(S.length+1))!=="-"+S){
+                            if(oldTid&&oldTid!=="transient-fault-alert"&&oldTid.slice(-(S.length+1))!=="-"+S){
                               el.setAttribute("data-testid",oldTid+"-"+S);
                             }
                           }
@@ -337,7 +401,7 @@ final class BenchmarkRuntimeScript {
                 js.append("var DELAY_MS=").append(delayMs).append(";\n");
                 js.append("var timer=null;\n");
                 js.append("var containers=[origGrid,origCartItems,origOrdersList].filter(Boolean);\n");
-                js.append("function setHidden(hidden){for(var i=0;i<containers.length;i++){containers[i].style.visibility=hidden?\"hidden\":\"\";}}\n");
+                js.append("function setHidden(hidden){for(var i=0;i<containers.length;i++){containers[i].style.visibility=hidden?\"hidden\":\"\";}setReady(!hidden);}\n");
                 js.append("function schedulePass(hideContainers){\n");
                 js.append("if(timer!==null){clearTimeout(timer);}\n");
                 js.append("if(hideContainers){setHidden(true);}\n");
@@ -359,6 +423,7 @@ final class BenchmarkRuntimeScript {
                 js.append("schedulePass(true);\n");
             } else {
                 js.append("runPass();\n");
+                js.append("setReady(true);\n");
                 js.append("if(typeof MutationObserver===\"function\"){\n");
                 js.append("observer=new MutationObserver(function(records){\n");
                 js.append("for(var i=0;i<records.length;i++){if(records[i].addedNodes&&records[i].addedNodes.length>0){runPass();break;}}\n");
@@ -366,6 +431,8 @@ final class BenchmarkRuntimeScript {
                 js.append("if(document.body){observer.observe(document.body,{childList:true,subtree:true});}\n");
                 js.append("}\n");
             }
+        } else {
+            js.append("setReady(true);\n");
         }
 
         js.append("})();\n");

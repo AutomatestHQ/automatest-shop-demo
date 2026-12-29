@@ -2,6 +2,7 @@ package org.automatest.shop;
 
 import org.automatest.shop.BenchmarkConfig.MutationProfile;
 import org.automatest.shop.BenchmarkConfig.NegativeOracle;
+import org.automatest.shop.BenchmarkConfig.Preset;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -263,6 +264,11 @@ class ShopDemoServerTest {
         assertTrue(cssResp.body().contains(".order-row-id"));
         assertTrue(cssResp.body().contains(".order-row-status"));
         assertTrue(cssResp.body().contains(".order-row-total"));
+        assertTrue(cssResp.body().contains("prefers-reduced-motion: reduce"));
+        assertTrue(cssResp.body().contains("caliber-confirm-pulse"));
+        assertTrue(cssResp.body().contains("tabular-nums slashed-zero"));
+        assertTrue(cssResp.body().contains("100svh"));
+        assertTrue(cssResp.body().contains("#64748B"));
 
         HttpResponse<String> jsResp = client.send(
                 HttpRequest.newBuilder(URI.create(baseUrl + "/app.js")).GET().build(),
@@ -515,6 +521,242 @@ class ShopDemoServerTest {
         assertTrue(offManifest.contains("\"active\": false"));
         assertTrue(offManifest.contains("\"runtimeScriptSha256\": null"));
         assertTrue(offManifest.contains("\"seed\": null"));
+        assertTrue(offManifest.contains("\"preset\": \"none\""));
+        assertTrue(offManifest.contains("\"domLatencyMs\": 0"));
+        assertTrue(offManifest.contains("\"faultRatePercent\": 0"));
+    }
+
+    @Test
+    void benchmarkPresetsLatencyFaultRateAndFailClosedParsing() {
+        BenchmarkConfig slowDom = BenchmarkConfig.parse(
+                new String[]{"--benchmark-preset=slow-dom", "--benchmark-seed=101"},
+                Map.of(),
+                new Properties()
+        );
+        assertTrue(slowDom.isActive());
+        assertEquals(Preset.SLOW_DOM, slowDom.preset());
+        assertEquals(MutationProfile.NONE, slowDom.mutationProfile());
+        assertEquals(250, slowDom.domLatencyMs());
+        assertEquals(0, slowDom.faultRatePercent());
+        assertEquals(101L, slowDom.effectiveSeed());
+
+        BenchmarkConfig flakyApi = BenchmarkConfig.parse(
+                new String[]{},
+                Map.of("BENCHMARK_PRESET", "flaky-api", "BENCHMARK_SEED", "7"),
+                new Properties()
+        );
+        assertEquals(Preset.FLAKY_API, flakyApi.preset());
+        assertEquals(35, flakyApi.faultRatePercent());
+        assertEquals(0, flakyApi.domLatencyMs());
+
+        BenchmarkConfig fullChaosOverride = BenchmarkConfig.parse(
+                new String[]{"--benchmark-preset=full-chaos", "--benchmark-dom-latency-ms=120", "--benchmark-fault-rate=50"},
+                Map.of(),
+                new Properties()
+        );
+        assertEquals(Preset.FULL_CHAOS, fullChaosOverride.preset());
+        assertEquals(MutationProfile.D5, fullChaosOverride.mutationProfile());
+        assertEquals(120, fullChaosOverride.domLatencyMs());
+        assertEquals(50, fullChaosOverride.faultRatePercent());
+        assertEquals(120, fullChaosOverride.effectiveDomDelayMs());
+
+        BenchmarkConfig instant = BenchmarkConfig.parse(
+                new String[]{"--benchmark-preset=instant"},
+                Map.of(),
+                new Properties()
+        );
+        assertFalse(instant.isActive());
+
+        assertThrows(IllegalArgumentException.class, () ->
+                BenchmarkConfig.parse(new String[]{"--benchmark-preset=unknown"}, Map.of(), new Properties()));
+        assertThrows(IllegalArgumentException.class, () ->
+                BenchmarkConfig.parse(new String[]{"--benchmark-dom-latency-ms=-1"}, Map.of(), new Properties()));
+        assertThrows(IllegalArgumentException.class, () ->
+                BenchmarkConfig.parse(new String[]{"--benchmark-dom-latency-ms=5001"}, Map.of(), new Properties()));
+        assertThrows(IllegalArgumentException.class, () ->
+                BenchmarkConfig.parse(new String[]{"--benchmark-fault-rate=101"}, Map.of(), new Properties()));
+        assertThrows(IllegalArgumentException.class, () ->
+                BenchmarkConfig.parse(new String[]{"--benchmark-preset=instant", "--benchmark-seed=42"}, Map.of(), new Properties()));
+    }
+
+    @Test
+    void queryFlagOptInAndTestHooksAreDeterministicAndFailClosed() throws Exception {
+        // Default server: ready + seed-state work; probe returns 404 without query params
+        HttpResponse<String> readyResp = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__benchmark/ready")).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(200, readyResp.statusCode());
+        assertTrue(readyResp.body().contains("\"ready\":true"));
+        assertNoOracleLeak(readyResp.body(), false);
+
+        HttpResponse<String> defaultProbe = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__benchmark/probe")).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(404, defaultProbe.statusCode());
+
+        // Seed state endpoint returns deterministic fixtures and rejects unknown presets
+        HttpResponse<String> seedCart = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__benchmark/seed-state?preset=student-cart")).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(200, seedCart.statusCode());
+        assertTrue(seedCart.body().contains("\"preset\":\"student-cart\""));
+        assertTrue(seedCart.body().contains("mechanical-keyboard"));
+
+        HttpResponse<String> badSeedPreset = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__benchmark/seed-state?preset=bogus")).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(400, badSeedPreset.statusCode());
+
+        // Query-flag opt-in on default server injects runtime script and serves deterministic runtime.js
+        String query = "bench_latency_ms=25&bench_fault_rate=50&bench_seed=42";
+        HttpResponse<String> htmlQ = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/?" + query)).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(200, htmlQ.statusCode());
+        assertTrue(htmlQ.body().contains("/__benchmark/runtime.js?bench_latency_ms=25&amp;bench_fault_rate=50&amp;bench_seed=42"));
+
+        HttpResponse<String> rtQ = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__benchmark/runtime.js?" + query)).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(200, rtQ.statusCode());
+        assertTrue(rtQ.body().contains("DELAY_MS=25;"));
+        assertTrue(rtQ.body().contains("FAULT_RATE=50;"));
+        assertNoOracleLeak(rtQ.body(), false);
+
+        // Fail-closed invalid query params -> 400
+        for (String badQuery : List.of(
+                "bench_profile=D9",
+                "bench_seed=42",
+                "bench_fault_rate=101",
+                "bench_latency_ms=9999",
+                "bench_unknown=1"
+        )) {
+            HttpResponse<String> bad = client.send(
+                    HttpRequest.newBuilder(URI.create(baseUrl + "/?" + badQuery)).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(400, bad.statusCode(), "Expected 400 for query: " + badQuery);
+        }
+
+        // Deterministic probe sequence repeats identically after POST /__benchmark/reset
+        BenchmarkConfig faultCfg = new BenchmarkConfig(
+                MutationProfile.NONE, NegativeOracle.NONE, Preset.FLAKY_API, 10, 50, 42L, false
+        );
+        ShopDemoServer benchServer = new ShopDemoServer(0, faultCfg);
+        benchServer.start();
+        try {
+            String bUrl = "http://127.0.0.1:" + benchServer.getPort();
+
+            // Locked server rejects query overrides with 409
+            HttpResponse<String> conflict = client.send(
+                    HttpRequest.newBuilder(URI.create(bUrl + "/?bench_preset=slow-dom")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(409, conflict.statusCode());
+
+            // Non-POST to reset fails with 405
+            HttpResponse<String> getReset = client.send(
+                    HttpRequest.newBuilder(URI.create(bUrl + "/__benchmark/reset")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(405, getReset.statusCode());
+
+            java.util.ArrayList<String> seqRun1 = new java.util.ArrayList<>();
+            for (int i = 0; i < 6; i++) {
+                HttpResponse<String> p = client.send(
+                        HttpRequest.newBuilder(URI.create(bUrl + "/__benchmark/probe")).GET().build(),
+                        HttpResponse.BodyHandlers.ofString()
+                );
+                assertNoOracleLeak(p.body(), false);
+                seqRun1.add(p.statusCode() + ":" + p.body());
+            }
+
+            HttpResponse<String> resetResp = client.send(
+                    HttpRequest.newBuilder(URI.create(bUrl + "/__benchmark/reset"))
+                            .POST(HttpRequest.BodyPublishers.noBody())
+                            .build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, resetResp.statusCode());
+            assertTrue(resetResp.body().contains("\"reset\":true"));
+            assertTrue(resetResp.body().contains("\"stateEpoch\":1"));
+
+            java.util.ArrayList<String> seqRun2 = new java.util.ArrayList<>();
+            for (int i = 0; i < 6; i++) {
+                HttpResponse<String> p = client.send(
+                        HttpRequest.newBuilder(URI.create(bUrl + "/__benchmark/probe")).GET().build(),
+                        HttpResponse.BodyHandlers.ofString()
+                );
+                seqRun2.add(p.statusCode() + ":" + p.body());
+            }
+
+            assertEquals(seqRun1, seqRun2, "Identical seed must repeat exact probe fault/delay sequence after reset");
+            assertTrue(seqRun1.stream().anyMatch(s -> s.startsWith("503:")), "50% fault rate with seed=42 should produce at least one 503 in 6 probes");
+            assertTrue(seqRun1.stream().anyMatch(s -> s.startsWith("200:")), "50% fault rate with seed=42 should produce at least one 200 in 6 probes");
+
+            // HEAD /__benchmark/probe must NOT advance probeSequence
+            client.send(
+                    HttpRequest.newBuilder(URI.create(bUrl + "/__benchmark/reset"))
+                            .POST(HttpRequest.BodyPublishers.noBody())
+                            .build(),
+                    HttpResponse.BodyHandlers.discarding()
+            );
+            HttpResponse<Void> headProbe = client.send(
+                    HttpRequest.newBuilder(URI.create(bUrl + "/__benchmark/probe"))
+                            .method("HEAD", HttpRequest.BodyPublishers.noBody())
+                            .build(),
+                    HttpResponse.BodyHandlers.discarding()
+            );
+            assertTrue(headProbe.statusCode() == 200 || headProbe.statusCode() == 503);
+            HttpResponse<String> firstAfterHead = client.send(
+                    HttpRequest.newBuilder(URI.create(bUrl + "/__benchmark/probe")).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertTrue(firstAfterHead.body().contains("\"seq\":0"), "HEAD probe must not increment probe sequence");
+        } finally {
+            benchServer.stop(0);
+        }
+
+        // Canonical query preserves explicit bench_profile=none override on preset with default D5
+        BenchmarkConfig noneOverride = BenchmarkConfig.parseQuery(
+                "bench_preset=locator-shift&bench_profile=none&bench_oracle=D6&bench_seed=42"
+        );
+        assertEquals(MutationProfile.NONE, noneOverride.mutationProfile());
+        String canonical = noneOverride.toCanonicalQuery();
+        assertTrue(canonical.contains("bench_profile=none"), "toCanonicalQuery must preserve explicit none override: " + canonical);
+        BenchmarkConfig roundTripped = BenchmarkConfig.parseQuery(canonical);
+        assertEquals(MutationProfile.NONE, roundTripped.mutationProfile());
+        assertEquals(NegativeOracle.D6, roundTripped.negativeOracle());
+
+        // Duplicates, signed +1, and control-char JSON escaping over HTTP
+        for (String badPath : List.of(
+                "/__benchmark/seed-state?preset=empty&preset=student-cart",
+                "/__benchmark/probe?bench_fault_rate=50&seq=+1",
+                "/__benchmark/probe?bench_fault_rate=50&seq=%2B1",
+                "/__benchmark/probe?bench_fault_rate=50&seq=1&seq=2",
+                "/?bench_profile=bad%0Aline"
+        )) {
+            HttpResponse<String> badResp = client.send(
+                    HttpRequest.newBuilder(URI.create(baseUrl + badPath)).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(400, badResp.statusCode(), "Expected 400 for " + badPath);
+            assertFalse(badResp.body().contains("\n"), "Error JSON must escape control chars: " + badResp.body());
+        }
+
+        // Direct malformed percent-encoding unit checks (fail closed on target/bench params, ignore unrelated params)
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkConfig.parseQuery("bench_profile=%ZZ"));
+        assertThrows(IllegalArgumentException.class, () -> BenchmarkConfig.parseQuery("bench_%ZZ=1"));
+        assertThrows(IllegalArgumentException.class, () -> ShopDemoServer.extractQueryParam("preset=%ZZ", "preset"));
+        assertThrows(IllegalArgumentException.class, () -> ShopDemoServer.extractQueryParam("seq=%ZZ", "seq"));
+        assertEquals(null, BenchmarkConfig.parseQuery("utm=%ZZ"));
+        assertEquals(null, ShopDemoServer.extractQueryParam("utm=%ZZ", "preset"));
     }
 
     private static byte[] loadClasspathBytes(String path) throws Exception {

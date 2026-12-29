@@ -1,0 +1,12 @@
+{
+  "name": "automatest-shop-demo-e2e",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Real browser Playwright E2E suite for Automatest Demo Shop (Caliber v2.1 UX, user journeys, localStorage durability, deterministic benchmark modes).",
+  "scripts": {
+    "e2e": "node run-e2e.mjs"
+  },
+  "devDependencies": {
+    "playwright": "1.66.1"
+  }
+}
