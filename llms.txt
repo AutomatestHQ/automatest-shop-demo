@@ -1,0 +1,41 @@
+# Automatest Demo Shop
+
+> Zero-dependency Java 25 e-commerce SUT with client-side `localStorage` state and deterministic selectors for pure Selenium WebDriver and CI grids.
+
+## Docs & Agent Contract
+
+- [README.md](README.md): Quickstart, credentials, security hardening, and opt-in benchmark profiles (`v1.1.0+`).
+- [AGENTS.md](AGENTS.md): Slim agent contract with verified routes, DOM selectors, `localStorage` keys, and CI commands.
+- [Automatest Docs Portal](https://docs.automatest.org/): Ecosystem documentation portal.
+- [Automatest Docs Portal llms.txt](https://docs.automatest.org/llms.txt): Ecosystem LLM index.
+- [LICENSE](LICENSE): MIT License.
+
+## Key Source Files
+
+- [ShopDemoServer.java](src/main/java/org/automatest/shop/ShopDemoServer.java): Built-in `com.sun.net.httpserver.HttpServer` host binding `0.0.0.0:<port>` (default `8080`).
+- [BenchmarkConfig.java](src/main/java/org/automatest/shop/BenchmarkConfig.java): Opt-in CLI/env/JVM/query benchmark configuration (off by default; exit code `2` on invalid flags).
+- [index.html](src/main/resources/static/index.html): Login, catalog, cart/checkout, confirmation, and orders views with deterministic `id`/`data-testid` selectors.
+- [app.js](src/main/resources/static/app.js): Client-side auth, 12-item catalog, cart, checkout, and orders state (frozen against `refs/tags/v1.0.0` in CI).
+- [theme.js](src/main/resources/static/theme.js): OS-aware light/dark theme toggle backed by `automatest_theme`.
+- [pom.xml](pom.xml): Maven build (Java 25, JUnit 5 test scope only, optional `-Psbom` CycloneDX profile).
+- [Dockerfile](Dockerfile): Digest-pinned multi-stage Temurin 25 Alpine build running as UID/GID `10001`.
+- [ci.yml](.github/workflows/ci.yml): Brand palette, DOM contract, Maven verify, Node VM smoke, Playwright E2E, SBOM/Trivy, and Docker smoke checks.
+- [e2e/package.json](e2e/package.json): Playwright E2E test runner (`npm run e2e`).
+
+## HTTP Routes
+
+- `GET /health`, `GET /healthz`: Returns `{"status":"UP","app":"automatest-shop-demo","version":"1.0.0"}`.
+- `GET /`, `GET /index.html`: Serves the SPA HTML (optional `?bench_*` query params when server benchmark mode is off).
+- `GET /styles.css`, `GET /app.js`, `GET /theme.js`: Static app assets.
+- `GET /favicon.ico`, `GET /favicon.svg`: SVG favicon (`image/svg+xml`).
+- `GET /fonts/caliber-duo.css`, `GET /fonts/CaliberDisplay-{Bold,SemiBold}.woff2`, `GET /fonts/CaliberText-{Medium,Regular}.woff2`: Self-hosted fonts.
+- `GET /automatest-lockup-light.svg`, `GET /automatest-lockup-dark.svg`: Brand lockup SVGs.
+- `GET /__benchmark/ready`: Returns `{"ready":true,"stateEpoch":<n>}`.
+- `POST /__benchmark/reset`: Resets probe sequence counter to `0` and increments `stateEpoch`.
+- `GET /__benchmark/seed-state?preset=<empty|student-cart|student-orders|engineer-empty>`: Returns deterministic `localStorage` fixtures.
+- `GET /__benchmark/probe`, `GET /__benchmark/runtime.js`: Active only when a benchmark profile or query override is enabled (`404` when disabled).
+
+## Optional Links
+
+- [GitHub Repository](https://github.com/AutomatestHQ/automatest-shop-demo)
+- [Release v1.0.0](https://github.com/AutomatestHQ/automatest-shop-demo/releases/tag/v1.0.0)
