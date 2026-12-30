@@ -51,6 +51,15 @@
     var queryParam = readQueryLabParam();
     if (queryParam === "off" || queryParam === "none" || queryParam === "reset") {
       writeStoredMode(null);
+      if (typeof window.fetch === "function") {
+        window.fetch("/__lab/reset", { method: "POST" })
+          .then(function (resp) {
+            return resp.text();
+          })
+          .catch(function () {
+            // Ignore cleanup errors when lab mode is already off
+          });
+      }
       return null;
     }
     if (queryParam && Object.prototype.hasOwnProperty.call(VALID_MODES, queryParam)) {
@@ -67,6 +76,7 @@
   }
 
   var root = document.documentElement;
+  var appShell = document.getElementById("app-shell");
   var banner = document.getElementById("lab-banner");
   var modeLabel = document.getElementById("lab-mode-label");
   var liveStatus = document.getElementById("lab-live-status");
@@ -80,6 +90,7 @@
   var loginForm = document.getElementById("login-form");
 
   var activeTimers = [];
+  var containerTimers = Object.create(null);
   var bypassOrderClick = false;
   var bypassAddClick = false;
   var retryInFlight = false;
@@ -88,9 +99,46 @@
   var staleGeneration = 0;
   var retryAlertEl = null;
 
+  function isAuthenticatedShellVisible() {
+    return Boolean(appShell && !appShell.classList.contains("hidden"));
+  }
+
   function buildSessionId() {
     retrySessionCounter += 1;
-    return "lab-" + Date.now().toString(36) + "-" + retrySessionCounter;
+    var entropy = "";
+    if (window.crypto && typeof window.crypto.getRandomValues === "function") {
+      var buf = new Uint32Array(2);
+      window.crypto.getRandomValues(buf);
+      entropy = buf[0].toString(16) + buf[1].toString(16);
+    } else {
+      entropy = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
+    }
+    return "lab-" + entropy + "-" + retrySessionCounter;
+  }
+
+  function cancelTimer(id) {
+    if (id == null) {
+      return;
+    }
+    window.clearTimeout(id);
+    var idx = activeTimers.indexOf(id);
+    if (idx !== -1) {
+      activeTimers.splice(idx, 1);
+    }
+  }
+
+  function scheduleContainerTimer(slotKey, fn, delayMs) {
+    if (containerTimers[slotKey] != null) {
+      cancelTimer(containerTimers[slotKey]);
+    }
+    var id = scheduleTimer(function () {
+      if (containerTimers[slotKey] === id) {
+        delete containerTimers[slotKey];
+      }
+      fn();
+    }, delayMs);
+    containerTimers[slotKey] = id;
+    return id;
   }
 
   function scheduleTimer(fn, delayMs) {
@@ -112,6 +160,7 @@
     while (activeTimers.length > 0) {
       window.clearTimeout(activeTimers.pop());
     }
+    containerTimers = Object.create(null);
   }
 
   function setLabState(state, message) {
@@ -205,7 +254,9 @@
       placeOrderBtn.disabled = false;
       placeOrderBtn.removeAttribute("aria-busy");
     }
-    setRetryAlertVisible(false);
+    if (retryAlertEl) {
+      retryAlertEl.classList.add("hidden");
+    }
     delete root.dataset.labMode;
     delete root.dataset.labState;
     delete root.dataset.labDomGeneration;
@@ -218,32 +269,82 @@
       shopStatus.textContent = "Wait-Lab mode reset.";
     }
     if (typeof window.fetch === "function") {
-      window.fetch("/__lab/reset", { method: "POST" }).catch(function () {
-        // Ignore network errors during cleanup
-      });
+      window.fetch("/__lab/reset", { method: "POST" })
+        .then(function (resp) {
+          return resp.text();
+        })
+        .catch(function () {
+          // Ignore network errors during cleanup
+        });
     }
   }
 
-  function runLatencyHydration(container, label) {
+  function findAddButtonBySlug(slug) {
+    if (!productGrid || !slug) {
+      return null;
+    }
+    var buttons = productGrid.querySelectorAll("[data-add-slug]");
+    for (var i = 0; i < buttons.length; i++) {
+      if (buttons[i].getAttribute("data-add-slug") === slug) {
+        return buttons[i];
+      }
+    }
+    return null;
+  }
+
+  function runLatencyHydration(slotKey, container, label) {
+    if (!container || !isAuthenticatedShellVisible()) {
+      return;
+    }
     setContainerBusy(container, true);
+    var lockOrderBtn = container === cartItems && placeOrderBtn;
+    if (lockOrderBtn) {
+      placeOrderBtn.disabled = true;
+      placeOrderBtn.setAttribute("aria-busy", "true");
+    }
     setLabState("loading", "Loading " + label + " (" + LATENCY_DELAY_MS + "ms delay)...");
-    scheduleTimer(function () {
+    scheduleContainerTimer(slotKey, function () {
       setContainerBusy(container, false);
+      if (lockOrderBtn) {
+        placeOrderBtn.disabled = false;
+        placeOrderBtn.removeAttribute("aria-busy");
+      }
       setLabState("ready", label + " ready (" + LATENCY_DELAY_MS + "ms).");
     }, LATENCY_DELAY_MS);
   }
 
-  function scheduleStaleDomRefresh(container, label) {
-    if (!container || activeMode !== "stale-dom") {
+  function findFocusMatch(container, focusId, focusTestId) {
+    if (!container) {
+      return null;
+    }
+    var nodes = container.querySelectorAll("[id],[data-testid]");
+    for (var i = 0; i < nodes.length; i++) {
+      if (focusId && nodes[i].getAttribute("id") === focusId) {
+        return nodes[i];
+      }
+      if (focusTestId && nodes[i].getAttribute("data-testid") === focusTestId) {
+        return nodes[i];
+      }
+    }
+    return null;
+  }
+
+  function scheduleStaleDomRefresh(slotKey, container, label) {
+    if (!container || activeMode !== "stale-dom" || !isAuthenticatedShellVisible()) {
       return;
     }
     setLabState("stabilizing", "Refreshing " + label + " DOM...");
-    scheduleTimer(function () {
+    scheduleContainerTimer(slotKey, function () {
       if (!container || activeMode !== "stale-dom") {
         return;
       }
       var children = Array.prototype.slice.call(container.children);
       if (children.length > 0) {
+        var activeEl = document.activeElement;
+        var restoreFocus = Boolean(activeEl && container.contains(activeEl));
+        var focusId = restoreFocus ? activeEl.getAttribute("id") : null;
+        var focusTestId = restoreFocus ? activeEl.getAttribute("data-testid") : null;
+
         staleGeneration += 1;
         for (var i = 0; i < children.length; i++) {
           var current = children[i];
@@ -254,6 +355,12 @@
           replacement.setAttribute("data-lab-generation", String(staleGeneration));
           current.parentNode.replaceChild(replacement, current);
         }
+        if (restoreFocus && (focusId || focusTestId)) {
+          var focusTarget = findFocusMatch(container, focusId, focusTestId);
+          if (focusTarget && typeof focusTarget.focus === "function") {
+            focusTarget.focus();
+          }
+        }
         root.dataset.labDomGeneration = String(staleGeneration);
         setLabState("ready", "DOM refreshed (generation " + staleGeneration + ").");
       } else {
@@ -263,7 +370,11 @@
   }
 
   function initLatencyPreset() {
-    runLatencyHydration(productGrid, "Catalog");
+    if (isAuthenticatedShellVisible()) {
+      runLatencyHydration("catalog", productGrid, "Catalog");
+    } else {
+      setLabState("ready", "Latency lab armed (" + LATENCY_DELAY_MS + "ms).");
+    }
 
     document.addEventListener("click", function (ev) {
       if (activeMode !== "latency") {
@@ -285,14 +396,20 @@
         var slug = addBtn.getAttribute("data-add-slug");
         setContainerBusy(productGrid, true);
         setLabState("loading", "Adding item (" + LATENCY_DELAY_MS + "ms delay)...");
-        scheduleTimer(function () {
+        scheduleContainerTimer("catalog", function () {
           setContainerBusy(productGrid, false);
-          var freshBtn = document.querySelector('[data-add-slug="' + slug + '"]');
+          var freshBtn = findAddButtonBySlug(slug);
           if (freshBtn) {
             bypassAddClick = true;
-            freshBtn.click();
+            try {
+              freshBtn.click();
+            } finally {
+              bypassAddClick = false;
+            }
+            setLabState("ready", "Item added to cart (" + LATENCY_DELAY_MS + "ms).");
+          } else {
+            setLabState("ready", "Add-to-cart cancelled (item no longer visible).");
           }
-          setLabState("ready", "Item added to cart (" + LATENCY_DELAY_MS + "ms).");
         }, LATENCY_DELAY_MS);
         return;
       }
@@ -307,11 +424,15 @@
         placeOrderBtn.disabled = true;
         placeOrderBtn.setAttribute("aria-busy", "true");
         setLabState("loading", "Confirming order (" + LATENCY_DELAY_MS + "ms delay)...");
-        scheduleTimer(function () {
+        scheduleContainerTimer("checkout", function () {
           placeOrderBtn.disabled = false;
           placeOrderBtn.removeAttribute("aria-busy");
           bypassOrderClick = true;
-          placeOrderBtn.click();
+          try {
+            placeOrderBtn.click();
+          } finally {
+            bypassOrderClick = false;
+          }
           setLabState("ready", "Order confirmed (" + LATENCY_DELAY_MS + "ms).");
         }, LATENCY_DELAY_MS);
       }
@@ -322,14 +443,14 @@
         if (activeMode !== "latency") {
           return;
         }
-        runLatencyHydration(productGrid, "Filtered catalog");
+        runLatencyHydration("catalog", productGrid, "Filtered catalog");
       });
     }
 
     if (navProductsBtn) {
       navProductsBtn.addEventListener("click", function () {
         if (activeMode === "latency") {
-          runLatencyHydration(productGrid, "Catalog");
+          runLatencyHydration("catalog", productGrid, "Catalog");
         }
       });
     }
@@ -337,15 +458,15 @@
     if (navCartBtn) {
       navCartBtn.addEventListener("click", function () {
         if (activeMode === "latency") {
-          runLatencyHydration(cartItems, "Cart");
+          runLatencyHydration("cart", cartItems, "Cart");
         }
       });
     }
 
     if (loginForm) {
       loginForm.addEventListener("submit", function () {
-        if (activeMode === "latency") {
-          runLatencyHydration(productGrid, "Catalog");
+        if (activeMode === "latency" && isAuthenticatedShellVisible()) {
+          runLatencyHydration("catalog", productGrid, "Catalog");
         }
       });
     }
@@ -353,26 +474,32 @@
 
   function initStaleDomPreset() {
     root.dataset.labDomGeneration = "0";
-    scheduleStaleDomRefresh(productGrid, "catalog");
+    if (isAuthenticatedShellVisible()) {
+      scheduleStaleDomRefresh("catalog", productGrid, "catalog");
+    } else {
+      setLabState("ready", "Stale DOM lab armed (" + STALE_DOM_DELAY_MS + "ms).");
+    }
 
     if (navProductsBtn) {
       navProductsBtn.addEventListener("click", function () {
-        scheduleStaleDomRefresh(productGrid, "catalog");
+        scheduleStaleDomRefresh("catalog", productGrid, "catalog");
       });
     }
     if (navCartBtn) {
       navCartBtn.addEventListener("click", function () {
-        scheduleStaleDomRefresh(cartItems, "cart");
+        scheduleStaleDomRefresh("cart", cartItems, "cart");
       });
     }
     if (categoryFilter) {
       categoryFilter.addEventListener("change", function () {
-        scheduleStaleDomRefresh(productGrid, "catalog");
+        scheduleStaleDomRefresh("catalog", productGrid, "catalog");
       });
     }
     if (loginForm) {
       loginForm.addEventListener("submit", function () {
-        scheduleStaleDomRefresh(productGrid, "catalog");
+        if (isAuthenticatedShellVisible()) {
+          scheduleStaleDomRefresh("catalog", productGrid, "catalog");
+        }
       });
     }
   }
@@ -433,7 +560,11 @@
             setRetryAlertVisible(false);
             retrySessionId = buildSessionId();
             bypassOrderClick = true;
-            placeOrderBtn.click();
+            try {
+              placeOrderBtn.click();
+            } finally {
+              bypassOrderClick = false;
+            }
             setLabState("ready", "Order confirmed after HTTP 429 retry.");
             return;
           }

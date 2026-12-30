@@ -885,12 +885,14 @@ class ShopDemoServerTest {
             assertNoOracleLeak(resp.body(), true);
         }
 
-        // Invalid, blank, duplicate, or control-char ?lab= values fail closed with 400
+        // Invalid, blank, missing-value, duplicate, control-char, or combined bench+lab queries fail closed with 400
         for (String badQuery : List.of(
+                "lab",
                 "lab=invalid",
                 "lab=",
                 "lab=latency&lab=stale-dom",
-                "lab=bad%0Aline"
+                "lab=bad%0Aline",
+                "lab=latency&bench_preset=slow-dom"
         )) {
             HttpResponse<String> resp = client.send(
                     HttpRequest.newBuilder(URI.create(baseUrl + "/?" + badQuery)).GET().build(),
@@ -902,30 +904,42 @@ class ShopDemoServerTest {
         }
         assertThrows(IllegalArgumentException.class, () -> ShopDemoServer.validateLabQueryParam("lab=%ZZ"));
 
-        // Locked benchmark server rejects ?lab= override with 409
+        // Locked benchmark server rejects ?lab= override AND /__lab/* endpoints with 409
         ShopDemoServer locked = new ShopDemoServer(0, new BenchmarkConfig(
                 MutationProfile.D1, NegativeOracle.NONE, 42L, false
         ));
         locked.start();
         try {
+            String lockedBase = "http://127.0.0.1:" + locked.getPort();
             HttpResponse<String> conflict = client.send(
-                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + locked.getPort() + "/?lab=latency"))
+                    HttpRequest.newBuilder(URI.create(lockedBase + "/?lab=latency"))
                             .GET().build(),
                     HttpResponse.BodyHandlers.ofString()
             );
             assertEquals(409, conflict.statusCode());
             assertSecurityHeaders(conflict, "locked GET /?lab=latency");
+
+            for (String lockedLabEp : List.of("/__lab/retry-once?session=s1", "/__lab/reset")) {
+                HttpResponse<String> lockedPost = client.send(
+                        HttpRequest.newBuilder(URI.create(lockedBase + lockedLabEp))
+                                .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                        HttpResponse.BodyHandlers.ofString()
+                );
+                assertEquals(409, lockedPost.statusCode(), "Expected 409 on locked server for POST " + lockedLabEp);
+                assertSecurityHeaders(lockedPost, "locked POST " + lockedLabEp);
+            }
         } finally {
             locked.stop(0);
         }
 
-        // Non-POST requests to /__lab/retry-once and /__lab/reset fail closed with 405
+        // Non-POST requests to /__lab/retry-once and /__lab/reset fail closed with 405 + Allow: POST
         for (String labEp : List.of("/__lab/retry-once?session=s1", "/__lab/reset")) {
             HttpResponse<String> getResp = client.send(
                     HttpRequest.newBuilder(URI.create(baseUrl + labEp)).GET().build(),
                     HttpResponse.BodyHandlers.ofString()
             );
             assertEquals(405, getResp.statusCode(), "Expected 405 for GET " + labEp);
+            assertEquals("POST", getResp.headers().firstValue("Allow").orElse(""));
             assertSecurityHeaders(getResp, "GET " + labEp);
         }
 
@@ -994,6 +1008,29 @@ class ShopDemoServerTest {
                 HttpResponse.BodyHandlers.ofString()
         );
         assertEquals(429, afterReset.statusCode());
+
+        // Bounded LRU eviction evicts only oldest entry and preserves active recent sessions (no global wipe)
+        HttpResponse<String> recentFirst = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=recent-survivor"))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(429, recentFirst.statusCode());
+        for (int i = 0; i < ShopDemoServer.MAX_LAB_RETRY_SESSIONS - 1; i++) {
+            HttpResponse<String> filler = client.send(
+                    HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=filler-" + i))
+                            .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(429, filler.statusCode());
+        }
+        // Oldest session (junit-session-1) was evicted, while recent-survivor must still resolve to 200 on 2nd attempt
+        HttpResponse<String> recentSecond = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=recent-survivor"))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(200, recentSecond.statusCode(), "LRU eviction must preserve active recent sessions");
     }
 
     private static byte[] loadClasspathBytes(String path) throws Exception {

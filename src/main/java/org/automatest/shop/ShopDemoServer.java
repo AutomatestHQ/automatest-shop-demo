@@ -9,11 +9,11 @@ import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
+import java.util.LinkedHashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
 import java.util.Set;
-import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
@@ -47,7 +47,7 @@ public final class ShopDemoServer {
     private static final Set<String> ALLOWED_LAB_MODES =
             Set.of("latency", "stale-dom", "retry-once", "off", "none", "reset");
     private static final Pattern LAB_SESSION_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
-    private static final int MAX_LAB_RETRY_SESSIONS = 512;
+    static final int MAX_LAB_RETRY_SESSIONS = 512;
 
     private static final String RUNTIME_SCRIPT_TAG =
             "  <script src=\"" + RUNTIME_SCRIPT_PATH + "\"></script>\n";
@@ -71,7 +71,12 @@ public final class ShopDemoServer {
     private final byte[] runtimeJsBytes;
     private final AtomicLong probeSequence = new AtomicLong(0);
     private final AtomicLong stateEpoch = new AtomicLong(0);
-    private final ConcurrentHashMap<String, Integer> labRetryAttempts = new ConcurrentHashMap<>();
+    private final Map<String, Integer> labRetryAttempts = new LinkedHashMap<>(64, 0.75f, true) {
+        @Override
+        protected boolean removeEldestEntry(Map.Entry<String, Integer> eldest) {
+            return size() > MAX_LAB_RETRY_SESSIONS;
+        }
+    };
 
     public ShopDemoServer(int port) throws IOException {
         this(port, BenchmarkConfig.disabled());
@@ -197,7 +202,9 @@ public final class ShopDemoServer {
                     return;
                 }
                 probeSequence.set(0);
-                labRetryAttempts.clear();
+                synchronized (labRetryAttempts) {
+                    labRetryAttempts.clear();
+                }
                 long epoch = stateEpoch.incrementAndGet();
                 String payload = "{\"reset\":true,\"stateEpoch\":" + epoch + ",\"seq\":0}";
                 sendBytes(exchange, 200, "application/json; charset=utf-8",
@@ -207,10 +214,17 @@ public final class ShopDemoServer {
 
             if (LAB_RESET_PATH.equals(path)) {
                 if (!"POST".equalsIgnoreCase(method)) {
+                    exchange.getResponseHeaders().set("Allow", "POST");
                     sendMethodNotAllowed(exchange, method);
                     return;
                 }
-                labRetryAttempts.clear();
+                if (serverConfig.isActive()) {
+                    sendConflict(exchange, method, "Server benchmark profile is locked");
+                    return;
+                }
+                synchronized (labRetryAttempts) {
+                    labRetryAttempts.clear();
+                }
                 sendBytes(exchange, 200, "application/json; charset=utf-8",
                         "{\"reset\":true}".getBytes(StandardCharsets.UTF_8), method);
                 return;
@@ -218,7 +232,12 @@ public final class ShopDemoServer {
 
             if (LAB_RETRY_ONCE_PATH.equals(path)) {
                 if (!"POST".equalsIgnoreCase(method)) {
+                    exchange.getResponseHeaders().set("Allow", "POST");
                     sendMethodNotAllowed(exchange, method);
+                    return;
+                }
+                if (serverConfig.isActive()) {
+                    sendConflict(exchange, method, "Server benchmark profile is locked");
                     return;
                 }
                 handleLabRetryOnce(exchange, method, exchange.getRequestURI().getRawQuery());
@@ -364,6 +383,11 @@ public final class ShopDemoServer {
             sendBadRequest(exchange, method, ex.getMessage());
             return;
         }
+        if (labMode != null && queryConfig != null) {
+            sendBadRequest(exchange, method,
+                    "Cannot combine ?lab= Wait-Lab mode with ?bench_* benchmark query parameters");
+            return;
+        }
         if (queryConfig == null) {
             sendBytes(exchange, 200, "text/html; charset=utf-8", indexHtmlBytes, method);
             return;
@@ -405,18 +429,17 @@ public final class ShopDemoServer {
             return;
         }
 
-        if (labRetryAttempts.size() >= MAX_LAB_RETRY_SESSIONS && !labRetryAttempts.containsKey(session)) {
-            labRetryAttempts.clear();
-        }
-        boolean[] firstAttempt = new boolean[1];
-        labRetryAttempts.compute(session, (key, existing) -> {
-            if (existing == null) {
-                firstAttempt[0] = true;
-                return 1;
+        boolean firstAttempt;
+        synchronized (labRetryAttempts) {
+            if (labRetryAttempts.containsKey(session)) {
+                labRetryAttempts.remove(session);
+                firstAttempt = false;
+            } else {
+                labRetryAttempts.put(session, 1);
+                firstAttempt = true;
             }
-            return null;
-        });
-        if (firstAttempt[0]) {
+        }
+        if (firstAttempt) {
             exchange.getResponseHeaders().set("Retry-After", "1");
             String body = "{\"ok\":false,\"status\":429,\"attempt\":1,\"retryAfterSeconds\":1,"
                     + "\"message\":\"Rate limited (HTTP 429). Please retry confirming your order.\"}";

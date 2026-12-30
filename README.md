@@ -116,7 +116,7 @@ GET /healthz
 
 ## Opt-In Benchmark Profiles (`v1.1.0+`)
 
-Benchmark profiles are **strictly OFF by default** so zero-flag student startup serves the unmodified classpath static assets (`index.html`, `app.js`, `styles.css`, `favicon.svg`, `automatest-lockup-{light,dark}.svg`, and `/fonts/*`) with `/__benchmark/runtime.js` disabled (`404`). Released git tags **`v1.0.0`** (Course Repo B immutable pin) and **`v1.1.0`** (`AutomatestBench` immutable pin) remain permanently frozen and unmodified while `main` tracks the Caliber Design System v2.0 UI (with zero breaking DOM ID, `data-testid`, existing contract selector, slug, `localStorage`, copy, or existing route changes; adds `/favicon.svg`, `/automatest-lockup-{light,dark}.svg`, and `/fonts/*`).
+Benchmark profiles are **strictly OFF by default** so zero-flag student startup serves the unmodified classpath static assets (`index.html`, `app.js`, `styles.css`, `theme.js`, `lab.js`, `favicon.svg`, `automatest-lockup-{light,dark}.svg`, and `/fonts/*`) with `/__benchmark/runtime.js` disabled (`404`). Released git tags **`v1.0.0`** (Course Repo B immutable pin) and **`v1.1.0`** (`AutomatestBench` immutable pin) remain permanently frozen and unmodified while `main` tracks the Caliber Design System v2.1 UI (with zero breaking DOM ID, `data-testid`, existing contract selector, slug, `localStorage`, copy, or existing route changes; adds `/favicon.svg`, `/automatest-lockup-{light,dark}.svg`, `/theme.js`, `/lab.js`, and `/fonts/*`).
 
 | CLI Flag | Env Var | JVM Property | Allowed Values | Default |
 | --- | --- | --- | --- | --- |

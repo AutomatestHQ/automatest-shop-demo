@@ -100,25 +100,27 @@
     if (!region) {
       return;
     }
-    region.textContent = "";
-    region.textContent = message;
+    region.textContent = region.textContent === message ? message + "\u200B" : message;
   }
 
   function triggerTransientClass(el, className, attrName, durationMs) {
     if (!el) {
       return;
     }
+    var reduced = isReducedMotion();
     el.classList.remove(className);
     el.setAttribute(attrName, "active");
     if (el._caliberTimer) {
       window.clearTimeout(el._caliberTimer);
       el._caliberTimer = null;
     }
-    // Force layout reflow so rapid consecutive clicks restart the single-shot keyframe cleanly.
-    void el.offsetWidth;
+    if (!reduced) {
+      // Force layout reflow so rapid consecutive clicks restart the single-shot keyframe cleanly.
+      void el.offsetWidth;
+    }
     el.classList.add(className);
 
-    var clearDelay = isReducedMotion() ? 60 : durationMs;
+    var clearDelay = reduced ? 60 : durationMs;
     el._caliberTimer = window.setTimeout(function () {
       el.classList.remove(className);
       el.removeAttribute(attrName);

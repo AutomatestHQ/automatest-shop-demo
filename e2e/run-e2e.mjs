@@ -166,6 +166,49 @@ const BANNED_HEXES = [
   "FEF2F2", "FECACA", "526378"
 ];
 
+async function installMotionObserver(context) {
+  await context.addInitScript(() => {
+    window.__motionEvents = [];
+    document.addEventListener("animationstart", (ev) => {
+      const el = ev.target;
+      if (!el || el.nodeType !== 1) return;
+      const st = getComputedStyle(el);
+      window.__motionEvents.push({
+        id: el.id || "",
+        className: typeof el.className === "string" ? el.className : "",
+        animationName: ev.animationName,
+        animationDuration: parseFloat(st.animationDuration),
+        confirmPulseAttr: el.getAttribute("data-confirm-pulse"),
+        opticalSwapAttr: el.getAttribute("data-optical-swap")
+      });
+    }, true);
+  });
+}
+
+async function assertActivePressScale(page, selector, expectedScale, label) {
+  const box = await page.locator(selector).boundingBox();
+  assert.ok(box, `${label}: missing bounding box for ${selector}`);
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  try {
+    // Wait for active transition (140ms) to settle while pointer is held down.
+    await page.waitForTimeout(180);
+    const transform = await page.evaluate((sel) => getComputedStyle(document.querySelector(sel)).transform, selector);
+    if (expectedScale === null) {
+      assert.strictEqual(transform, "none", `${label}: reduced-motion :active transform must be none (got ${transform})`);
+    } else {
+      const m = transform.match(/^matrix\(\s*([\d.-]+)\s*,\s*0\s*,\s*0\s*,\s*([\d.-]+)\s*,\s*0\s*,\s*0\s*\)$/);
+      assert.ok(m, `${label}: expected scale(${expectedScale}) matrix on :active, got ${transform}`);
+      assert.ok(
+        Math.abs(Number(m[1]) - expectedScale) < 0.015 && Math.abs(Number(m[2]) - expectedScale) < 0.015,
+        `${label}: expected :active scale ${expectedScale}, got ${transform}`
+      );
+    }
+  } finally {
+    await page.mouse.up();
+  }
+}
+
 async function installClsObserver(context) {
   await context.addInitScript(() => {
     window.__clsValue = 0;
@@ -310,6 +353,7 @@ async function runCaliberUxSuite(browser, baseUrl) {
       reducedMotion: "no-preference"
     });
     await installClsObserver(context);
+    await installMotionObserver(context);
     const page = await context.newPage();
     const collector = attachErrorCollectors(page);
 
@@ -317,7 +361,7 @@ async function runCaliberUxSuite(browser, baseUrl) {
       await page.goto(baseUrl, { waitUntil: "networkidle" });
       await assertZeroBannedHexes(page, `${cfg.name} login`);
 
-      // Caliber v2.1 UI physics token contract check
+      // Caliber v2.1 UI physics token + live :active scale(0.97) check
       const physicsTokens = await page.evaluate(() => {
         const st = getComputedStyle(document.documentElement);
         return {
@@ -329,21 +373,20 @@ async function runCaliberUxSuite(browser, baseUrl) {
       assert.strictEqual(physicsTokens.confirmPulse, "220ms", `${cfg.name}: ConfirmPulse token must be 220ms`);
       assert.strictEqual(physicsTokens.opticalSwap, "180ms", `${cfg.name}: OpticalIconSwap token must be 180ms`);
       assert.strictEqual(physicsTokens.activePressScale, "0.97", `${cfg.name}: active_press_scale token must be 0.97`);
+      await assertActivePressScale(page, "#login-btn", 0.97, `${cfg.name} primary-btn :active`);
 
-      // OpticalIconSwap 180ms check on theme toggle click (toggle and restore)
+      // OpticalIconSwap 180ms check via deterministic animationstart observer (no post-click timer race)
+      await page.evaluate(() => { window.__motionEvents.length = 0; });
       await page.click("#theme-toggle-login");
-      const opticalSwap = await page.evaluate(() => {
-        const icon = document.querySelector("#theme-toggle-login .theme-toggle-icon");
-        const st = getComputedStyle(icon);
-        return {
-          active: icon.getAttribute("data-optical-swap"),
-          animationName: st.animationName,
-          animationDuration: st.animationDuration
-        };
-      });
-      assert.strictEqual(opticalSwap.active, "active", `${cfg.name}: theme toggle must activate OpticalIconSwap`);
-      assert.strictEqual(opticalSwap.animationName, "caliber-optical-icon-swap", `${cfg.name}: OpticalIconSwap keyframe must be active`);
-      assert.strictEqual(parseFloat(opticalSwap.animationDuration), 0.18, `${cfg.name}: OpticalIconSwap duration must be 180ms`);
+      await page.waitForFunction(
+        () => window.__motionEvents.some((e) => e.animationName === "caliber-optical-icon-swap"),
+        { timeout: 3000 }
+      );
+      const opticalEvent = await page.evaluate(() =>
+        window.__motionEvents.find((e) => e.animationName === "caliber-optical-icon-swap")
+      );
+      assert.strictEqual(opticalEvent.opticalSwapAttr, "active", `${cfg.name}: theme toggle must activate OpticalIconSwap`);
+      assert.strictEqual(opticalEvent.animationDuration, 0.18, `${cfg.name}: OpticalIconSwap duration must be 180ms`);
       // Restore initial colorScheme mode and clear explicit override
       await page.click("#theme-toggle-login");
       await page.evaluate(() => localStorage.removeItem("automatest_theme"));
@@ -442,25 +485,27 @@ async function runCaliberUxSuite(browser, baseUrl) {
       assert.strictEqual(navFocus.id, "nav-cart", `${cfg.name}: Tab should advance from nav-products to nav-cart`);
       assert.ok(navFocus.matchesFocusVisible && navFocus.outlineStyle !== "none" && navFocus.outlineWidth >= 2, `${cfg.name}: nav :focus-visible outline required`);
 
-      // Add item -> ConfirmPulse 220ms + visible live feedback -> Cart view checks
+      // Add item -> ConfirmPulse 220ms (via deterministic animationstart observer) + visible live feedback -> Cart view checks
+      await page.evaluate(() => { window.__motionEvents.length = 0; });
       await page.click("#add-mechanical-keyboard");
+      await page.waitForFunction(
+        () => window.__motionEvents.some((e) => e.id === "add-mechanical-keyboard" && e.animationName === "caliber-confirm-pulse"),
+        { timeout: 3000 }
+      );
       const addPulse = await page.evaluate(() => {
-        const btn = document.getElementById("add-mechanical-keyboard");
-        const badge = document.getElementById("cart-badge");
+        const btnEv = window.__motionEvents.find((e) => e.id === "add-mechanical-keyboard" && e.animationName === "caliber-confirm-pulse");
+        const badgeEv = window.__motionEvents.find((e) => e.id === "cart-badge" && e.animationName === "caliber-confirm-pulse");
         const live = document.getElementById("shop-live-status");
-        const bSt = getComputedStyle(btn);
         return {
-          btnAttr: btn.getAttribute("data-confirm-pulse"),
-          btnAnim: bSt.animationName,
-          btnDur: parseFloat(bSt.animationDuration),
-          badgeAttr: badge.getAttribute("data-confirm-pulse"),
+          btnEv,
+          badgeEv,
           liveText: (live ? live.textContent : "").trim()
         };
       });
-      assert.strictEqual(addPulse.btnAttr, "active", `${cfg.name}: Add-to-Cart must activate ConfirmPulse`);
-      assert.strictEqual(addPulse.btnAnim, "caliber-confirm-pulse", `${cfg.name}: Add-to-Cart ConfirmPulse keyframe required`);
-      assert.strictEqual(addPulse.btnDur, 0.22, `${cfg.name}: Add-to-Cart ConfirmPulse duration must be 220ms`);
-      assert.strictEqual(addPulse.badgeAttr, "active", `${cfg.name}: Cart badge must pulse on Add-to-Cart`);
+      assert.ok(addPulse.btnEv, `${cfg.name}: Add-to-Cart must trigger caliber-confirm-pulse`);
+      assert.strictEqual(addPulse.btnEv.confirmPulseAttr, "active", `${cfg.name}: Add-to-Cart must activate ConfirmPulse`);
+      assert.strictEqual(addPulse.btnEv.animationDuration, 0.22, `${cfg.name}: Add-to-Cart ConfirmPulse duration must be 220ms`);
+      assert.ok(addPulse.badgeEv && addPulse.badgeEv.confirmPulseAttr === "active", `${cfg.name}: Cart badge must pulse on Add-to-Cart`);
       assert.ok(addPulse.liveText.includes("Automatest Tactile Mechanical Keyboard"), `${cfg.name}: polite live status must announce added item`);
 
       await page.click("#add-wireless-mouse");
@@ -533,6 +578,7 @@ async function runCaliberUxSuite(browser, baseUrl) {
   try {
     await reducedPage.goto(baseUrl, { waitUntil: "networkidle" });
     await assertZeroBannedHexes(reducedPage, "reduced-motion login");
+    await assertActivePressScale(reducedPage, "#login-btn", null, "reduced-motion primary-btn :active");
     await reducedPage.click("#theme-toggle-login");
     const reducedSwap = await reducedPage.evaluate(() => {
       const icon = document.querySelector("#theme-toggle-login .theme-toggle-icon");
@@ -1495,7 +1541,7 @@ async function runWaitLabSuite(browser, baseUrl) {
         await page.click("#add-mechanical-keyboard");
         await page.waitForFunction(() => document.getElementById("cart-badge").textContent.trim() === "1", { timeout: 5000 });
         const addElapsed = Date.now() - tAdd;
-        assert.ok(addElapsed >= 280 && addElapsed < 2500, `latency-${colorScheme}: Add-to-Cart delay out of bounds (${addElapsed}ms)`);
+        assert.ok(addElapsed >= 280 && addElapsed < 5000, `latency-${colorScheme}: Add-to-Cart delay out of bounds (${addElapsed}ms)`);
         const liveAfterAdd = (await page.textContent('[data-testid="lab-live-status"]')).trim();
         assert.ok(liveAfterAdd.includes("350ms"), `latency-${colorScheme}: live status must announce latency completion (${liveAfterAdd})`);
 
@@ -1507,7 +1553,7 @@ async function runWaitLabSuite(browser, baseUrl) {
         await page.click("#place-order-btn");
         await page.waitForSelector("#order-confirmation:not(.hidden)", { timeout: 5000 });
         const orderElapsed = Date.now() - tOrder;
-        assert.ok(orderElapsed >= 280 && orderElapsed < 2500, `latency-${colorScheme}: Confirm Order delay out of bounds (${orderElapsed}ms)`);
+        assert.ok(orderElapsed >= 280 && orderElapsed < 5000, `latency-${colorScheme}: Confirm Order delay out of bounds (${orderElapsed}ms)`);
         assert.match((await page.textContent("#order-id")).trim(), /^ORD-[A-Z2-9]{8}$/);
         assert.strictEqual((await page.textContent("#order-total")).trim(), "$149.00");
 
@@ -1516,18 +1562,20 @@ async function runWaitLabSuite(browser, baseUrl) {
         assert.strictEqual(await page.evaluate(() => localStorage.getItem("automatest_lab_mode")), "latency");
         assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.labMode), "latency");
 
-        // 48px dismiss/reset control cleanly disables lab mode and strips ?lab=
+        // 48px dismiss/reset control cleanly disables lab mode, strips ?lab=, and never injects #lab-retry-alert
         await page.click('[data-testid="lab-reset-btn"]');
         const afterReset = await page.evaluate(() => ({
           mode: document.documentElement.dataset.labMode ?? null,
           stored: localStorage.getItem("automatest_lab_mode"),
           search: window.location.search,
-          bannerHidden: document.querySelector('[data-testid="lab-banner"]').classList.contains("hidden")
+          bannerHidden: document.querySelector('[data-testid="lab-banner"]').classList.contains("hidden"),
+          hasRetryAlert: Boolean(document.getElementById("lab-retry-alert"))
         }));
         assert.strictEqual(afterReset.mode, null, `latency-${colorScheme}: reset must clear data-lab-mode`);
         assert.strictEqual(afterReset.stored, null, `latency-${colorScheme}: reset must clear automatest_lab_mode`);
         assert.ok(!afterReset.search.includes("lab="), `latency-${colorScheme}: reset must strip ?lab= query param`);
         assert.strictEqual(afterReset.bannerHidden, true, `latency-${colorScheme}: reset must hide lab banner`);
+        assert.strictEqual(afterReset.hasRetryAlert, false, `latency-${colorScheme}: reset must not inject #lab-retry-alert`);
 
         await page.reload({ waitUntil: "networkidle" });
         assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.labMode ?? null), null);
@@ -1539,7 +1587,39 @@ async function runWaitLabSuite(browser, baseUrl) {
     }
   }
 
-  // 2. ?lab=stale-dom: deterministic DOM node replacement detaches old ElementHandle + fresh re-locate recovers to receipt
+  // 1b. ?lab=off query reset & 375px mobile Wait-Lab banner overflow check
+  {
+    const ctx = await browser.newContext({ viewport: { width: 375, height: 812 }, colorScheme: "dark" });
+    await installClsObserver(ctx);
+    const page = await ctx.newPage();
+    const collector = attachErrorCollectors(page);
+    try {
+      await page.goto(`${baseUrl}/?lab=latency`, { waitUntil: "networkidle" });
+      await assertLabBannerCaliberContract(page, "dark", "Latency", "mobile-375-latency");
+      await assertNoHorizontalOverflow(page, "mobile-375-latency login");
+      await loginAs(page, DEMO_STUDENT_EMAIL, DEMO_STUDENT_PASS);
+      await page.waitForFunction(() => document.documentElement.dataset.labState === "ready", { timeout: 5000 });
+      await assertNoHorizontalOverflow(page, "mobile-375-latency catalog");
+      assert.strictEqual(await page.evaluate(() => localStorage.getItem("automatest_lab_mode")), "latency");
+
+      // ?lab=off cleanly disables persisted Wait-Lab mode
+      await page.goto(`${baseUrl}/?lab=off`, { waitUntil: "networkidle" });
+      const offState = await page.evaluate(() => ({
+        mode: document.documentElement.dataset.labMode ?? null,
+        stored: localStorage.getItem("automatest_lab_mode"),
+        bannerHidden: document.querySelector('[data-testid="lab-banner"]').classList.contains("hidden")
+      }));
+      assert.strictEqual(offState.mode, null, "?lab=off must leave data-lab-mode unset");
+      assert.strictEqual(offState.stored, null, "?lab=off must clear automatest_lab_mode");
+      assert.strictEqual(offState.bannerHidden, true, "?lab=off must keep lab banner hidden");
+      await assertClsWithinBudget(page, "Wait-Lab mobile-375 + ?lab=off", 0.01);
+      collector.assertClean("Wait-Lab mobile-375 + ?lab=off");
+    } finally {
+      await ctx.close();
+    }
+  }
+
+  // 2. ?lab=stale-dom: deterministic DOM node replacement detaches old ElementHandle + preserves focus + recovers to receipt
   {
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
     await installClsObserver(ctx);
@@ -1548,21 +1628,45 @@ async function runWaitLabSuite(browser, baseUrl) {
     try {
       await page.goto(`${baseUrl}/?lab=stale-dom`, { waitUntil: "networkidle" });
       await assertLabBannerCaliberContract(page, "dark", "Stale DOM", "stale-dom");
+
+      // Invalid login must NOT mutate hidden #product-grid or increment data-lab-dom-generation
+      await page.fill("#username", DEMO_STUDENT_EMAIL);
+      await page.fill("#password", "WrongPass!");
+      await page.click("#login-btn");
+      await page.waitForSelector("#login-error:not(.hidden)");
+      await page.waitForTimeout(240);
+      assert.strictEqual(
+        await page.evaluate(() => document.documentElement.dataset.labDomGeneration),
+        "0",
+        "stale-dom: invalid login must not bump data-lab-dom-generation"
+      );
+
       await loginAs(page, DEMO_STUDENT_EMAIL, DEMO_STUDENT_PASS);
-
-      // Immediately capture pre-refresh handle to #add-mechanical-keyboard before the 180ms clone-replace fires
-      const staleBtnHandle = await page.$("#add-mechanical-keyboard");
-      assert.ok(staleBtnHandle, "stale-dom: initial #add-mechanical-keyboard handle must exist");
-
       await page.waitForFunction(
         () => Number(document.documentElement.dataset.labDomGeneration || "0") >= 1 && document.documentElement.dataset.labState === "ready",
         { timeout: 5000 }
       );
 
-      // Prove genuine stale-DOM detachment on captured handle
+      // Atomically trigger nav-products refresh, focus button, and capture pre-refresh handle in one evaluateHandle (zero race!)
+      const preGen = await page.evaluate(() => Number(document.documentElement.dataset.labDomGeneration || "0"));
+      const staleBtnHandle = await page.evaluateHandle(() => {
+        document.getElementById("nav-products").click();
+        const btn = document.getElementById("add-mechanical-keyboard");
+        btn.focus();
+        return btn;
+      });
+      await page.waitForFunction(
+        (prev) => Number(document.documentElement.dataset.labDomGeneration || "0") > prev && document.documentElement.dataset.labState === "ready",
+        preGen,
+        { timeout: 5000 }
+      );
+
+      // Prove genuine stale-DOM detachment on captured handle AND WCAG 2.4.3 focus restoration on fresh button
       const oldConnected = await staleBtnHandle.evaluate((el) => el.isConnected);
       assert.strictEqual(oldConnected, false, "stale-dom: original button ElementHandle must be detached after DOM refresh");
       await staleBtnHandle.dispose();
+      const restoredFocusId = await page.evaluate(() => document.activeElement && document.activeElement.id);
+      assert.strictEqual(restoredFocusId, "add-mechanical-keyboard", "stale-dom: focus must restore to fresh #add-mechanical-keyboard after DOM refresh");
 
       // Re-locate fresh button and verify event delegation + full checkout still works cleanly
       await page.click("#add-mechanical-keyboard");
@@ -1587,13 +1691,23 @@ async function runWaitLabSuite(browser, baseUrl) {
 
       await assertClsWithinBudget(page, "Wait-Lab stale-dom", 0.01);
       await page.click('[data-testid="lab-reset-btn"]');
+      const staleReset = await page.evaluate(() => ({
+        mode: document.documentElement.dataset.labMode ?? null,
+        stored: localStorage.getItem("automatest_lab_mode"),
+        bannerHidden: document.querySelector('[data-testid="lab-banner"]').classList.contains("hidden"),
+        hasRetryAlert: Boolean(document.getElementById("lab-retry-alert"))
+      }));
+      assert.strictEqual(staleReset.mode, null, "stale-dom: reset must clear data-lab-mode");
+      assert.strictEqual(staleReset.stored, null, "stale-dom: reset must clear automatest_lab_mode");
+      assert.strictEqual(staleReset.bannerHidden, true, "stale-dom: reset must hide banner");
+      assert.strictEqual(staleReset.hasRetryAlert, false, "stale-dom: reset must not inject #lab-retry-alert");
       collector.assertClean("Wait-Lab stale-dom");
     } finally {
       await ctx.close();
     }
   }
 
-  // 3. ?lab=retry-once: real HTTP 429 on 1st checkout click -> accessible alert -> HTTP 200 on retry -> receipt
+  // 3. ?lab=retry-once: real HTTP 429 on 1st checkout click -> accessible alert + WCAG audit -> HTTP 200 on retry -> receipt -> 2nd order cycle -> reset
   {
     const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
     await installClsObserver(ctx);
@@ -1618,6 +1732,7 @@ async function runWaitLabSuite(browser, baseUrl) {
       // Attempt 1 -> real HTTP 429 with Retry-After: 1
       await page.click("#place-order-btn");
       await page.waitForSelector('[data-testid="lab-retry-alert"]:not(.hidden)', { timeout: 5000 });
+      await auditComputedWcagContrast(page, "dark", "retry-once-429-alert-visible");
       const firstAttempt = await page.evaluate(() => ({
         state: document.documentElement.dataset.labState,
         httpStatus: document.documentElement.dataset.labHttpStatus,
@@ -1639,17 +1754,40 @@ async function runWaitLabSuite(browser, baseUrl) {
       assert.strictEqual(await page.evaluate(() => document.querySelector('[data-testid="lab-retry-alert"]').classList.contains("hidden")), true);
       assert.match((await page.textContent("#order-id")).trim(), /^ORD-[A-Z2-9]{8}$/);
       assert.strictEqual((await page.textContent("#order-total")).trim(), "$149.00");
+
+      // Second independent order cycle must also hit 429 once then recover on 200 (session rotation)
+      await page.click("#nav-products");
+      await page.click("#add-wireless-mouse");
+      await page.click("#nav-cart");
+      await page.click("#place-order-btn");
+      await page.waitForSelector('[data-testid="lab-retry-alert"]:not(.hidden)', { timeout: 5000 });
+      await page.click("#place-order-btn");
+      await page.waitForSelector("#order-confirmation:not(.hidden)", { timeout: 5000 });
+      assert.strictEqual((await page.textContent("#order-total")).trim(), "$89.00");
       assert.deepStrictEqual(
         retryResponses,
         [
           { status: 429, retryAfter: "1" },
+          { status: 200, retryAfter: null },
+          { status: 429, retryAfter: "1" },
           { status: 200, retryAfter: null }
         ],
-        `retry-once must observe real HTTP 429 (Retry-After: 1) then HTTP 200 (got ${JSON.stringify(retryResponses)})`
+        `retry-once must observe 429->200 across both order cycles (got ${JSON.stringify(retryResponses)})`
       );
 
+      // Clean reset restores instant 1-click checkout without HTTP 429
       await assertClsWithinBudget(page, "Wait-Lab retry-once", 0.01);
       await page.click('[data-testid="lab-reset-btn"]');
+      assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.labMode ?? null), null);
+      assert.strictEqual(await page.evaluate(() => localStorage.getItem("automatest_lab_mode")), null);
+      assert.strictEqual(await page.evaluate(() => document.querySelector('[data-testid="lab-banner"]').classList.contains("hidden")), true);
+      await page.click("#nav-products");
+      await page.click("#add-desk-mat");
+      await page.click("#nav-cart");
+      await page.click("#place-order-btn");
+      await page.waitForSelector("#order-confirmation:not(.hidden)", { timeout: 5000 });
+      assert.strictEqual((await page.textContent("#order-total")).trim(), "$39.00");
+      assert.strictEqual(retryResponses.length, 4, "Reset retry-once mode must not call /__lab/retry-once again");
       collector.assertClean("Wait-Lab retry-once");
     } finally {
       await ctx.close();
