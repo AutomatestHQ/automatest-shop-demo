@@ -26,7 +26,7 @@ jobs:
           test "$(git rev-parse 'refs/tags/v1.1.0^{commit}')" = "1192b13a29068a53b98a3b0ffabf866e53328d7f"
           git diff --exit-code refs/tags/v1.0.0 -- src/main/resources/static/app.js
 
-      - name: Verify Caliber v2.0 zero-leak brand palette
+      - name: Verify Caliber v2.1 zero-leak brand palette
         run: |
           python3 -B - <<'EOF'
           import re
@@ -43,7 +43,7 @@ jobs:
               "06B6D4", "0B1220", "07111F", "102A31", "00263F", "AF0505", "FFB547", "FFC46B",
               "7FD8C4", "4CC2FF", "8CC8FF", "7CC4FA", "F5FDFF", "DFF5F4", "0EA5E9", "14B8A6",
               "0284C7", "0D9488", "0F766E", "DC2626", "7DD3FC", "FCA5A5", "F87171", "FEF2F2",
-              "FECACA", "526378",
+              "FECACA", "526378", "E11D48",
           ]
           banned_rgb_set = {
               (int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16))
@@ -192,7 +192,7 @@ jobs:
 
           verify_styles_css_contract(css)
 
-          for route in ['"/health", "/healthz"', '"/", "/index.html"', '"/styles.css"', '"/app.js"', '"/theme.js"', '"/favicon.ico", "/favicon.svg"', '"/fonts/caliber-duo.css"', '"/automatest-lockup-light.svg"', '"/automatest-lockup-dark.svg"']:
+          for route in ['"/health", "/healthz"', '"/", "/index.html"', '"/styles.css"', '"/app.js"', '"/theme.js"', '"/lab.js"', '"/favicon.ico", "/favicon.svg"', '"/fonts/caliber-duo.css"', '"/automatest-lockup-light.svg"', '"/automatest-lockup-dark.svg"']:
               assert route in server, f"Missing server route: {route}"
           print("Course DOM/route/localStorage contract verified.")
           EOF
@@ -679,7 +679,7 @@ jobs:
           }
           check_security_headers() {
             local port="$1"
-            for ep in / /styles.css /app.js /theme.js /health /healthz; do
+            for ep in / /styles.css /app.js /theme.js /lab.js /health /healthz; do
               hdrs="$(curl -fsSI "http://127.0.0.1:${port}${ep}" | tr -d '\r')"
               for directive in "default-src 'self'" "script-src 'self'" "style-src 'self'" "img-src 'self'" "font-src 'self'" "connect-src 'self'" "object-src 'none'" "base-uri 'none'" "frame-ancestors 'none'" "form-action 'self'"; do
                 printf '%s\n' "$hdrs" | grep -qi "^content-security-policy:.*${directive}"

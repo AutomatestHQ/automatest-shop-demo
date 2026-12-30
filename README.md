@@ -79,6 +79,23 @@ Any other email/password combination keeps `#login-view` visible and displays:
 | `automatest_cart` | Cart line items `[{"slug","title","price","qty"}]` | Cleared when `#place-order-btn` confirms an order |
 | `automatest_orders` | Confirmed orders `[{"orderId","status","total",...}]` | Persists across reloads and logouts until `#clear-orders-btn` is clicked |
 | `automatest_theme` | Optional UI theme override (`"light"` or `"dark"`) | Persists across reloads without flash-of-wrong-theme; defaults to OS `prefers-color-scheme` |
+| `automatest_lab_mode` | Optional Wait-Lab preset (`"latency"`, `"stale-dom"`, or `"retry-once"`) | Strictly absent by default; cleared on `#lab-reset-btn` click or `?lab=off` |
+
+### Opt-In Wait-Lab Synchronization Presets
+
+For Selenium WebDriver and SHAFT Engine explicit-wait lessons, three deterministic Wait-Lab presets are available strictly opt-in via `?lab=<preset>` (completely disabled by default for zero timing regression; invalid values fail closed with `400`, and locked benchmark servers reject overrides with `409`):
+
+| Query Param | Behavior | Synchronization Hooks (`data-testid` / ARIA) |
+| --- | --- | --- |
+| `?lab=latency` | Deterministic `350 ms` async delay on catalog hydration, Add-to-Cart, and Confirm Order | `html[data-lab-state="loading"|"ready"]`, `aria-busy`, `[data-testid="lab-live-status"]` |
+| `?lab=stale-dom` | Controlled `180 ms` DOM node replacement on catalog cards & cart rows (teaches `StaleElementReferenceException` recovery) | `html[data-lab-dom-generation]`, `[data-lab-generation]`, `[data-testid="lab-live-status"]` |
+| `?lab=retry-once` | First Confirm Order returns real HTTP `429 Too Many Requests` (`Retry-After: 1`) from `POST /__lab/retry-once`; second click returns `200` and confirms receipt | `[data-testid="lab-retry-alert"]` (`role="alert"`), `html[data-lab-http-status="429"|"200"]` |
+| `?lab=off` (or `#lab-reset-btn`) | Cleanly disables Wait-Lab, clears `automatest_lab_mode`, and calls `POST /__lab/reset` | `[data-testid="lab-banner"]`, `[data-testid="lab-reset-btn"]` (`48px` target) |
+
+### Caliber v2.1 UI Physics & Zero-CLS Lockups
+
+- **Motion Primitives:** `ConfirmPulse` (`220ms`) on Add-to-Cart & order confirmation, `OpticalIconSwap` (`180ms`) on theme toggle, and `active_press_scale: 0.97` tactile press feedback with strict `@media (prefers-reduced-motion: reduce)` `0ms` fallback.
+- **Zero-CLS Dual-Theme Lockups:** Storefront header & login lockups use semantic `<picture>` elements with explicit aspect geometry (`CLS <= 0.01`), WCAG 2.2 AA / SC 1.4.11 `#64748B` interactive borders, and `#F8FAFC` / `#162033` neutral Wait-Lab banner pill with a `6px` `#F59E0B` semantic warn dot.
 
 ### Security & Container Hardening
 
@@ -101,7 +118,7 @@ GET /healthz
 
 ## Opt-In Benchmark Profiles (`v1.1.0+`)
 
-Benchmark profiles are **strictly OFF by default** so zero-flag student startup serves the unmodified classpath static assets (`index.html`, `app.js`, `styles.css`, `favicon.svg`, `automatest-lockup-{light,dark}.svg`, and `/fonts/*`) with `/__benchmark/runtime.js` disabled (`404`). Released git tags **`v1.0.0`** (Course Repo B immutable pin) and **`v1.1.0`** (`AutomatestBench` immutable pin) remain permanently frozen and unmodified while `main` tracks the Caliber Design System v2.0 UI (with zero breaking DOM ID, `data-testid`, existing contract selector, slug, `localStorage`, copy, or existing route changes; adds `/favicon.svg`, `/automatest-lockup-{light,dark}.svg`, and `/fonts/*`).
+Benchmark profiles are **strictly OFF by default** so zero-flag student startup serves the unmodified classpath static assets (`index.html`, `app.js`, `styles.css`, `theme.js`, `lab.js`, `favicon.svg`, `automatest-lockup-{light,dark}.svg`, and `/fonts/*`) with `/__benchmark/runtime.js` disabled (`404`). Released git tags **`v1.0.0`** (Course Repo B immutable pin) and **`v1.1.0`** (`AutomatestBench` immutable pin) remain permanently frozen and unmodified while `main` tracks the Caliber Design System v2.1 UI (with zero breaking DOM ID, `data-testid`, existing contract selector, slug, `localStorage`, copy, or existing route changes; adds `/favicon.svg`, `/automatest-lockup-{light,dark}.svg`, `/theme.js`, `/lab.js`, and `/fonts/*`).
 
 | CLI Flag | Env Var | JVM Property | Allowed Values | Default |
 | --- | --- | --- | --- | --- |

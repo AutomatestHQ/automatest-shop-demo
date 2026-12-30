@@ -20,6 +20,13 @@
  *  - #21: Persistent Light/Stealth-Obsidian Dark theme toggle, zero-FOWT reload persistence,
  *         lockup SVG swapping, and computed WCAG 2.2 AA (>= 4.5:1 text) + SC 1.4.11 (>= 3.0:1
  *         UI borders) contrast audit across all views.
+ *  - #24: Caliber v2.1 UI physics (ConfirmPulse 220ms on Add-to-Cart, OpticalIconSwap 180ms on
+ *         theme toggle, active_press_scale 0.97), strict reduced-motion 0ms fallback, Zero-CLS
+ *         (<picture> dual-theme SVG lockups, CLS <= 0.01), and 0 banned legacy hexes.
+ *  - #25: Opt-in Wait-Lab presets (?lab=latency, ?lab=stale-dom, ?lab=retry-once) with real
+ *         HTTP 429 retry recovery, controlled stale-DOM detachment, deterministic timing bounds,
+ *         Caliber v2.1 neutral pill banner (#162033/#F8FAFC, 6dp #F59E0B dot, #64748B border,
+ *         48px reset control), and clean reset back to default fast path.
  */
 
 import assert from "node:assert/strict";
@@ -113,14 +120,19 @@ async function startServer(extraArgs = []) {
   };
 }
 
-function attachErrorCollectors(page) {
+function attachErrorCollectors(page, options = {}) {
+  const allowRetryOnce429 = Boolean(options.allowRetryOnce429);
   const consoleErrors = [];
   const pageErrors = [];
   const failedRequests = [];
 
   page.on("console", (msg) => {
     if (msg.type() === "error") {
-      consoleErrors.push(msg.text());
+      const text = msg.text();
+      if (allowRetryOnce429 && text.includes("status of 429")) {
+        return;
+      }
+      consoleErrors.push(text);
     }
   });
   page.on("pageerror", (err) => {
@@ -129,6 +141,9 @@ function attachErrorCollectors(page) {
   page.on("response", (res) => {
     const url = res.url();
     if (res.status() >= 400 && !url.includes("/__benchmark/probe")) {
+      if (allowRetryOnce429 && res.status() === 429 && url.includes("/__lab/retry-once")) {
+        return;
+      }
       failedRequests.push(`${res.status()} ${url}`);
     }
   });
@@ -140,6 +155,144 @@ function attachErrorCollectors(page) {
       assert.deepStrictEqual(failedRequests, [], `${label}: unexpected failed HTTP responses`);
     }
   };
+}
+
+const BANNED_HEXES = [
+  "06080D", "10141C", "161C28", "F2F7FF", "FF3B4D", "2F7DFF", "61D4FF", "1B5FD6",
+  "0A6FBF", "0060A8", "006EC0", "0162AB", "00E5FF", "474747", "484848", "083344",
+  "06B6D4", "0B1220", "07111F", "102A31", "00263F", "AF0505", "FFB547", "FFC46B",
+  "7FD8C4", "4CC2FF", "8CC8FF", "7CC4FA", "F5FDFF", "DFF5F4", "0EA5E9", "14B8A6",
+  "E11D48", "0284C7", "0D9488", "0F766E", "DC2626", "7DD3FC", "FCA5A5", "F87171",
+  "FEF2F2", "FECACA", "526378"
+];
+
+async function installMotionObserver(context) {
+  await context.addInitScript(() => {
+    window.__motionEvents = [];
+    document.addEventListener("animationstart", (ev) => {
+      const el = ev.target;
+      if (!el || el.nodeType !== 1) return;
+      const st = getComputedStyle(el);
+      window.__motionEvents.push({
+        id: el.id || "",
+        className: typeof el.className === "string" ? el.className : "",
+        animationName: ev.animationName,
+        animationDuration: parseFloat(st.animationDuration),
+        confirmPulseAttr: el.getAttribute("data-confirm-pulse"),
+        opticalSwapAttr: el.getAttribute("data-optical-swap")
+      });
+    }, true);
+  });
+}
+
+async function assertActivePressScale(page, selector, expectedScale, label) {
+  const box = await page.locator(selector).boundingBox();
+  assert.ok(box, `${label}: missing bounding box for ${selector}`);
+  await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  await page.mouse.down();
+  try {
+    // Wait for active transition (140ms) to settle while pointer is held down.
+    await page.waitForTimeout(180);
+    const transform = await page.evaluate((sel) => getComputedStyle(document.querySelector(sel)).transform, selector);
+    if (expectedScale === null) {
+      assert.strictEqual(transform, "none", `${label}: reduced-motion :active transform must be none (got ${transform})`);
+    } else {
+      const m = transform.match(/^matrix\(\s*([\d.-]+)\s*,\s*0\s*,\s*0\s*,\s*([\d.-]+)\s*,\s*0\s*,\s*0\s*\)$/);
+      assert.ok(m, `${label}: expected scale(${expectedScale}) matrix on :active, got ${transform}`);
+      assert.ok(
+        Math.abs(Number(m[1]) - expectedScale) < 0.015 && Math.abs(Number(m[2]) - expectedScale) < 0.015,
+        `${label}: expected :active scale ${expectedScale}, got ${transform}`
+      );
+    }
+  } finally {
+    await page.mouse.up();
+  }
+}
+
+async function installClsObserver(context) {
+  await context.addInitScript(() => {
+    window.__clsValue = 0;
+    window.__clsEntries = [];
+    if (typeof PerformanceObserver === "function") {
+      try {
+        const obs = new PerformanceObserver((list) => {
+          for (const entry of list.getEntries()) {
+            if (!entry.hadRecentInput) {
+              window.__clsValue += entry.value;
+              window.__clsEntries.push({ value: entry.value, startTime: entry.startTime });
+            }
+          }
+        });
+        obs.observe({ type: "layout-shift", buffered: true });
+      } catch {
+        // Ignore unsupported entry types
+      }
+    }
+  });
+}
+
+async function assertClsWithinBudget(page, label, maxCls = 0.01) {
+  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+  const { cls, entries } = await page.evaluate(() => ({
+    cls: Number((window.__clsValue || 0).toFixed(6)),
+    entries: window.__clsEntries || []
+  }));
+  assert.ok(
+    cls <= maxCls,
+    `${label}: CLS ${cls} exceeded budget ${maxCls} (entries=${JSON.stringify(entries)})`
+  );
+}
+
+async function assertZeroBannedHexes(page, label) {
+  const hits = await page.evaluate((bannedHexes) => {
+    const bannedRgb = new Set(
+      bannedHexes.map((h) => `${parseInt(h.slice(0, 2), 16)},${parseInt(h.slice(2, 4), 16)},${parseInt(h.slice(4, 6), 16)}`)
+    );
+    const hexRegex = new RegExp(`(?:#|%23)(?:${bannedHexes.join("|")})(?:[0-9a-f]{2})?(?![0-9a-f])`, "gi");
+    const violations = [];
+
+    for (const sheet of [...document.styleSheets]) {
+      let rules;
+      try {
+        rules = sheet.cssRules;
+      } catch {
+        continue;
+      }
+      const walk = (ruleList) => {
+        for (const rule of [...ruleList]) {
+          const text = rule.cssText || "";
+          const m = text.match(hexRegex);
+          if (m) {
+            violations.push(`cssText:${m.join(",")}`);
+          }
+          if (rule.cssRules) {
+            walk(rule.cssRules);
+          }
+        }
+      };
+      walk(rules);
+    }
+
+    const props = ["color", "backgroundColor", "borderTopColor", "borderRightColor", "borderBottomColor", "borderLeftColor", "outlineColor"];
+    const rgbRe = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)/i;
+    for (const el of document.querySelectorAll("*")) {
+      const st = getComputedStyle(el);
+      for (const prop of props) {
+        const val = st[prop];
+        if (!val) continue;
+        const m = val.match(rgbRe);
+        if (m) {
+          const key = `${m[1]},${m[2]},${m[3]}`;
+          if (bannedRgb.has(key)) {
+            violations.push(`dom:${el.tagName}#${el.id}.${el.className}:${prop}=${val}`);
+          }
+        }
+      }
+    }
+    return violations;
+  }, BANNED_HEXES);
+
+  assert.deepStrictEqual(hits, [], `${label}: banned Caliber legacy hex/rgb detected: ${JSON.stringify(hits)}`);
 }
 
 async function assertNoHorizontalOverflow(page, label) {
@@ -199,11 +352,44 @@ async function runCaliberUxSuite(browser, baseUrl) {
       colorScheme: cfg.colorScheme,
       reducedMotion: "no-preference"
     });
+    await installClsObserver(context);
+    await installMotionObserver(context);
     const page = await context.newPage();
     const collector = attachErrorCollectors(page);
 
     try {
       await page.goto(baseUrl, { waitUntil: "networkidle" });
+      await assertZeroBannedHexes(page, `${cfg.name} login`);
+
+      // Caliber v2.1 UI physics token + live :active scale(0.97) check
+      const physicsTokens = await page.evaluate(() => {
+        const st = getComputedStyle(document.documentElement);
+        return {
+          confirmPulse: st.getPropertyValue("--caliber-dur-confirm-pulse").trim(),
+          opticalSwap: st.getPropertyValue("--caliber-dur-optical-swap").trim(),
+          activePressScale: st.getPropertyValue("--caliber-active-press-scale").trim()
+        };
+      });
+      assert.strictEqual(physicsTokens.confirmPulse, "220ms", `${cfg.name}: ConfirmPulse token must be 220ms`);
+      assert.strictEqual(physicsTokens.opticalSwap, "180ms", `${cfg.name}: OpticalIconSwap token must be 180ms`);
+      assert.strictEqual(physicsTokens.activePressScale, "0.97", `${cfg.name}: active_press_scale token must be 0.97`);
+      await assertActivePressScale(page, "#login-btn", 0.97, `${cfg.name} primary-btn :active`);
+
+      // OpticalIconSwap 180ms check via deterministic animationstart observer (no post-click timer race)
+      await page.evaluate(() => { window.__motionEvents.length = 0; });
+      await page.click("#theme-toggle-login");
+      await page.waitForFunction(
+        () => window.__motionEvents.some((e) => e.animationName === "caliber-optical-icon-swap"),
+        { timeout: 3000 }
+      );
+      const opticalEvent = await page.evaluate(() =>
+        window.__motionEvents.find((e) => e.animationName === "caliber-optical-icon-swap")
+      );
+      assert.strictEqual(opticalEvent.opticalSwapAttr, "active", `${cfg.name}: theme toggle must activate OpticalIconSwap`);
+      assert.strictEqual(opticalEvent.animationDuration, 0.18, `${cfg.name}: OpticalIconSwap duration must be 180ms`);
+      // Restore initial colorScheme mode and clear explicit override
+      await page.click("#theme-toggle-login");
+      await page.evaluate(() => localStorage.removeItem("automatest_theme"));
 
       // Caliber Duo fonts loaded
       const loadedFamilies = await page.evaluate(async () => {
@@ -299,8 +485,29 @@ async function runCaliberUxSuite(browser, baseUrl) {
       assert.strictEqual(navFocus.id, "nav-cart", `${cfg.name}: Tab should advance from nav-products to nav-cart`);
       assert.ok(navFocus.matchesFocusVisible && navFocus.outlineStyle !== "none" && navFocus.outlineWidth >= 2, `${cfg.name}: nav :focus-visible outline required`);
 
-      // Add item -> Cart view checks
+      // Add item -> ConfirmPulse 220ms (via deterministic animationstart observer) + visible live feedback -> Cart view checks
+      await page.evaluate(() => { window.__motionEvents.length = 0; });
       await page.click("#add-mechanical-keyboard");
+      await page.waitForFunction(
+        () => window.__motionEvents.some((e) => e.id === "add-mechanical-keyboard" && e.animationName === "caliber-confirm-pulse"),
+        { timeout: 3000 }
+      );
+      const addPulse = await page.evaluate(() => {
+        const btnEv = window.__motionEvents.find((e) => e.id === "add-mechanical-keyboard" && e.animationName === "caliber-confirm-pulse");
+        const badgeEv = window.__motionEvents.find((e) => e.id === "cart-badge" && e.animationName === "caliber-confirm-pulse");
+        const live = document.getElementById("shop-live-status");
+        return {
+          btnEv,
+          badgeEv,
+          liveText: (live ? live.textContent : "").trim()
+        };
+      });
+      assert.ok(addPulse.btnEv, `${cfg.name}: Add-to-Cart must trigger caliber-confirm-pulse`);
+      assert.strictEqual(addPulse.btnEv.confirmPulseAttr, "active", `${cfg.name}: Add-to-Cart must activate ConfirmPulse`);
+      assert.strictEqual(addPulse.btnEv.animationDuration, 0.22, `${cfg.name}: Add-to-Cart ConfirmPulse duration must be 220ms`);
+      assert.ok(addPulse.badgeEv && addPulse.badgeEv.confirmPulseAttr === "active", `${cfg.name}: Cart badge must pulse on Add-to-Cart`);
+      assert.ok(addPulse.liveText.includes("Automatest Tactile Mechanical Keyboard"), `${cfg.name}: polite live status must announce added item`);
+
       await page.click("#add-wireless-mouse");
       await page.click("#nav-cart");
       await page.waitForSelector("#cart-section:not(.hidden)");
@@ -351,24 +558,45 @@ async function runCaliberUxSuite(browser, baseUrl) {
       assert.ok(orderAudit.fontVariantNumeric.includes("tabular-nums") && orderAudit.fontVariantNumeric.includes("slashed-zero"), `${cfg.name}: order row total must use tabular-nums slashed-zero`);
       assert.strictEqual(orderAudit.textAlign, "right", `${cfg.name}: order row total must be right-aligned`);
 
+      await assertClsWithinBudget(page, `Caliber UX [${cfg.name}]`, 0.01);
+      await assertZeroBannedHexes(page, `${cfg.name} authenticated`);
       collector.assertClean(`Caliber UX [${cfg.name}]`);
     } finally {
       await context.close();
     }
   }
 
-  // FrequencyZeroGate: prefers-reduced-motion: reduce -> zero-duration transitions & animations
+  // FrequencyZeroGate: prefers-reduced-motion: reduce -> zero-duration transitions & animations + CLS <= 0.01
   const reducedCtx = await browser.newContext({
     viewport: { width: 1440, height: 900 },
     colorScheme: "dark",
     reducedMotion: "reduce"
   });
+  await installClsObserver(reducedCtx);
   const reducedPage = await reducedCtx.newPage();
   const reducedCollector = attachErrorCollectors(reducedPage);
   try {
     await reducedPage.goto(baseUrl, { waitUntil: "networkidle" });
+    await assertZeroBannedHexes(reducedPage, "reduced-motion login");
+    await assertActivePressScale(reducedPage, "#login-btn", null, "reduced-motion primary-btn :active");
+    await reducedPage.click("#theme-toggle-login");
+    const reducedSwap = await reducedPage.evaluate(() => {
+      const icon = document.querySelector("#theme-toggle-login .theme-toggle-icon");
+      const sun = document.querySelector("#theme-toggle-login .theme-icon-sun");
+      return {
+        iconAnim: getComputedStyle(icon).animationDuration,
+        sunTrans: getComputedStyle(sun).transitionDuration
+      };
+    });
+    assert.strictEqual(parseFloat(reducedSwap.iconAnim), 0, `FrequencyZeroGate: OpticalIconSwap animationDuration must be 0s (got ${reducedSwap.iconAnim})`);
+    assert.strictEqual(parseFloat(reducedSwap.sunTrans), 0, `FrequencyZeroGate: theme icon transitionDuration must be 0s (got ${reducedSwap.sunTrans})`);
+    await reducedPage.click("#theme-toggle-login");
+
     await loginAs(reducedPage, DEMO_STUDENT_EMAIL, DEMO_STUDENT_PASS);
     await reducedPage.click("#add-mechanical-keyboard");
+    const reducedAddDur = await reducedPage.evaluate(() => getComputedStyle(document.getElementById("add-mechanical-keyboard")).animationDuration);
+    assert.strictEqual(parseFloat(reducedAddDur), 0, `FrequencyZeroGate: Add-to-Cart ConfirmPulse must be 0s under reduced motion (got ${reducedAddDur})`);
+
     await reducedPage.click("#nav-cart");
     await reducedPage.click("#place-order-btn");
     await reducedPage.waitForSelector("#order-confirmation:not(.hidden)");
@@ -396,12 +624,13 @@ async function runCaliberUxSuite(browser, baseUrl) {
         `FrequencyZeroGate: ${key} animationDuration must be 0s (got ${val.animationDuration})`
       );
     }
+    await assertClsWithinBudget(reducedPage, "FrequencyZeroGate reduced-motion", 0.01);
     reducedCollector.assertClean("FrequencyZeroGate reduced-motion");
   } finally {
     await reducedCtx.close();
   }
 
-  console.log("PASS [Suite 1 / #17]: Caliber v2.1 UX (1440px & 375px Light/Dark + FrequencyZeroGate + ConfirmPulse + :focus-visible)");
+  console.log("PASS [Suite 1 / #17 & #24]: Caliber v2.1 UX + UI Physics (ConfirmPulse 220ms, OpticalIconSwap 180ms, 0.97 press, CLS <= 0.01, 0 banned hexes, FrequencyZeroGate)");
 }
 
 async function runFullJourneySuite(browser, baseUrl) {
@@ -718,6 +947,7 @@ async function runSecurityHeadersSuite(baseUrl) {
     "/styles.css",
     "/app.js",
     "/theme.js",
+    "/lab.js",
     "/health",
     "/healthz",
     "/favicon.svg",
@@ -852,7 +1082,8 @@ async function auditComputedWcagContrast(page, expectedTheme, screenLabel) {
       ".cart-item-title", ".cart-item-unit", ".cart-item-qty", ".cart-total-label", ".cart-total-value",
       ".qty-btn", ".remove-btn", ".danger-outline-btn",
       ".detail-label", ".detail-value", ".status-badge",
-      ".order-row-id", ".order-row-meta", ".order-row-status", ".order-row-total"
+      ".order-row-id", ".order-row-meta", ".order-row-status", ".order-row-total",
+      ".lab-banner-title", ".lab-live-status", ".lab-reset-btn"
     ];
 
     const textFailures = [];
@@ -895,7 +1126,7 @@ async function auditComputedWcagContrast(page, expectedTheme, screenLabel) {
 
     const borderSelectors = [
       "input", "select", ".theme-toggle-btn", ".nav-btn", ".primary-btn",
-      ".add-to-cart-btn", ".qty-btn", ".remove-btn", ".danger-outline-btn"
+      ".add-to-cart-btn", ".qty-btn", ".remove-btn", ".danger-outline-btn", ".lab-reset-btn"
     ];
     const borderFailures = [];
     const seenBorder = new Set();
@@ -973,27 +1204,42 @@ async function auditComputedWcagContrast(page, expectedTheme, screenLabel) {
 }
 
 async function assertLockupVisibility(page, expectedTheme, scopeSelector, label) {
+  const expectedPath = expectedTheme === "dark" ? "/automatest-lockup-dark.svg" : "/automatest-lockup-light.svg";
+  await page.waitForFunction(
+    ({ scope, suffix }) => {
+      const root = document.querySelector(scope);
+      const img = root ? root.querySelector('picture[data-dual-lockup="true"] img') : null;
+      return Boolean(img && img.complete && img.naturalWidth > 0 && (img.currentSrc || img.src).endsWith(suffix));
+    },
+    { scope: scopeSelector, suffix: expectedPath },
+    { timeout: 5000 }
+  );
+
   const state = await page.evaluate((scope) => {
     const root = document.querySelector(scope);
-    const lightImg = root.querySelector(".brand-lockup-light");
-    const darkImg = root.querySelector(".brand-lockup-dark");
-    const lSt = getComputedStyle(lightImg);
-    const dSt = getComputedStyle(darkImg);
+    const picture = root.querySelector('picture[data-dual-lockup="true"]');
+    const darkSource = picture.querySelector(".brand-lockup-dark-source");
+    const lightSource = picture.querySelector(".brand-lockup-light-source");
+    const img = picture.querySelector("img");
+    const rect = img.getBoundingClientRect();
     return {
-      lightSrc: lightImg.getAttribute("src"),
-      darkSrc: darkImg.getAttribute("src"),
-      lightVisible: lSt.display !== "none" && lightImg.getBoundingClientRect().width > 0 && lightImg.naturalWidth > 0,
-      darkVisible: dSt.display !== "none" && darkImg.getBoundingClientRect().width > 0 && darkImg.naturalWidth > 0
+      hasPicture: Boolean(picture),
+      darkSrcset: darkSource ? darkSource.getAttribute("srcset") : null,
+      lightSrcset: lightSource ? lightSource.getAttribute("srcset") : null,
+      currentSrc: img.currentSrc || img.src,
+      naturalWidth: img.naturalWidth,
+      width: rect.width,
+      height: rect.height,
+      geometry: picture.getAttribute("data-geometry")
     };
   }, scopeSelector);
 
-  assert.strictEqual(state.lightSrc, "/automatest-lockup-light.svg", `${label}: light lockup src mismatch`);
-  assert.strictEqual(state.darkSrc, "/automatest-lockup-dark.svg", `${label}: dark lockup src mismatch`);
-  if (expectedTheme === "dark") {
-    assert.ok(state.darkVisible && !state.lightVisible, `${label}: dark theme must show dark lockup only (${JSON.stringify(state)})`);
-  } else {
-    assert.ok(state.lightVisible && !state.darkVisible, `${label}: light theme must show light lockup only (${JSON.stringify(state)})`);
-  }
+  assert.ok(state.hasPicture, `${label}: expected Zero-CLS <picture> dual-theme lockup`);
+  assert.strictEqual(state.geometry, "caliber-v1", `${label}: <picture> must declare caliber-v1 geometry`);
+  assert.strictEqual(state.lightSrcset, "/automatest-lockup-light.svg", `${label}: light source srcset mismatch`);
+  assert.strictEqual(state.darkSrcset, "/automatest-lockup-dark.svg", `${label}: dark source srcset mismatch`);
+  assert.ok(state.currentSrc.endsWith(expectedPath), `${label}: expected ${expectedPath}, got ${state.currentSrc}`);
+  assert.ok(state.naturalWidth > 0 && state.width > 0 && state.height > 0, `${label}: lockup image must have non-zero dimensions (${JSON.stringify(state)})`);
 }
 
 async function runThemeToggleAndContrastSuite(browser, baseUrl) {
@@ -1208,6 +1454,349 @@ async function runThemeToggleAndContrastSuite(browser, baseUrl) {
   console.log("PASS [Suite 5 / #21]: Persistent Light/Dark Theme Toggle, Zero-FOWT Reload (OS Light & OS Dark), Lockup Swap & WCAG 2.2 AA/SC 1.4.11 Contrast Gate");
 }
 
+async function assertLabBannerCaliberContract(page, expectedTheme, expectedPresetLabel, contextLabel) {
+  const info = await page.evaluate(() => {
+    const banner = document.querySelector('[data-testid="lab-banner"]');
+    const dot = document.querySelector('[data-testid="lab-warn-dot"]');
+    const resetBtn = document.querySelector('[data-testid="lab-reset-btn"]');
+    const modeLabel = document.querySelector('[data-testid="lab-mode-label"]');
+    const bSt = getComputedStyle(banner);
+    const dSt = getComputedStyle(dot);
+    const rRect = resetBtn.getBoundingClientRect();
+    return {
+      hidden: banner.classList.contains("hidden"),
+      bannerBg: bSt.backgroundColor,
+      bannerBorder: bSt.borderTopColor,
+      dotBg: dSt.backgroundColor,
+      dotW: parseFloat(dSt.width),
+      dotH: parseFloat(dSt.height),
+      resetW: rRect.width,
+      resetH: rRect.height,
+      labelText: (modeLabel.textContent || "").trim()
+    };
+  });
+
+  assert.strictEqual(info.hidden, false, `${contextLabel}: lab banner must be visible`);
+  assert.strictEqual(
+    info.bannerBg,
+    expectedTheme === "dark" ? "rgb(22, 32, 51)" : "rgb(248, 250, 252)",
+    `${contextLabel}: lab banner must use #162033 (dark) or #F8FAFC (light), got ${info.bannerBg}`
+  );
+  assert.strictEqual(info.bannerBorder, "rgb(100, 116, 139)", `${contextLabel}: lab banner border must be #64748B`);
+  assert.strictEqual(info.dotBg, "rgb(245, 158, 11)", `${contextLabel}: warn dot must be #F59E0B`);
+  assert.strictEqual(info.dotW, 6, `${contextLabel}: warn dot width must be 6px`);
+  assert.strictEqual(info.dotH, 6, `${contextLabel}: warn dot height must be 6px`);
+  assert.ok(info.resetW >= 48 && info.resetH >= 48, `${contextLabel}: reset control must be >= 48x48px (got ${info.resetW}x${info.resetH})`);
+  assert.ok(info.labelText.includes(expectedPresetLabel), `${contextLabel}: banner label mismatch (${info.labelText})`);
+  await auditComputedWcagContrast(page, expectedTheme, `${contextLabel}-lab-banner`);
+}
+
+async function runWaitLabSuite(browser, baseUrl) {
+  // 0. Default fast path: lab mode strictly disabled, banner hidden, zero overhead, CLS <= 0.01
+  {
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
+    await installClsObserver(ctx);
+    const page = await ctx.newPage();
+    const collector = attachErrorCollectors(page);
+    try {
+      const t0 = Date.now();
+      await page.goto(baseUrl, { waitUntil: "networkidle" });
+      await loginAs(page, DEMO_STUDENT_EMAIL, DEMO_STUDENT_PASS);
+      await page.click("#add-mechanical-keyboard");
+      await page.click("#nav-cart");
+      await page.click("#place-order-btn");
+      await page.waitForSelector("#order-confirmation:not(.hidden)");
+      const fastElapsed = Date.now() - t0;
+      const labState = await page.evaluate(() => ({
+        mode: document.documentElement.dataset.labMode ?? null,
+        bannerHidden: document.querySelector('[data-testid="lab-banner"]').classList.contains("hidden"),
+        stored: localStorage.getItem("automatest_lab_mode")
+      }));
+      assert.strictEqual(labState.mode, null, "Default fast path must leave data-lab-mode unset");
+      assert.strictEqual(labState.bannerHidden, true, "Default fast path must keep lab banner hidden");
+      assert.strictEqual(labState.stored, null, "Default fast path must not write automatest_lab_mode");
+      assert.ok(fastElapsed < 3000, `Default fast path regression (${fastElapsed}ms)`);
+      await assertClsWithinBudget(page, "Wait-Lab default fast path", 0.01);
+      collector.assertClean("Wait-Lab default fast path");
+    } finally {
+      await ctx.close();
+    }
+  }
+
+  // 1. ?lab=latency: deterministic 350ms async bounds, Light & Dark Caliber banner audit, receipt recovery & clean reset
+  {
+    for (const colorScheme of ["dark", "light"]) {
+      const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme });
+      await installClsObserver(ctx);
+      const page = await ctx.newPage();
+      const collector = attachErrorCollectors(page);
+      try {
+        await page.goto(`${baseUrl}/?lab=latency`, { waitUntil: "networkidle" });
+        await assertLabBannerCaliberContract(page, colorScheme, "Latency", `latency-${colorScheme}`);
+        await loginAs(page, DEMO_STUDENT_EMAIL, DEMO_STUDENT_PASS);
+        await page.waitForFunction(() => document.documentElement.dataset.labState === "ready", { timeout: 5000 });
+
+        // Add-to-Cart delayed deterministically (~350ms)
+        const tAdd = Date.now();
+        await page.click("#add-mechanical-keyboard");
+        await page.waitForFunction(() => document.getElementById("cart-badge").textContent.trim() === "1", { timeout: 5000 });
+        const addElapsed = Date.now() - tAdd;
+        assert.ok(addElapsed >= 280 && addElapsed < 5000, `latency-${colorScheme}: Add-to-Cart delay out of bounds (${addElapsed}ms)`);
+        const liveAfterAdd = (await page.textContent('[data-testid="lab-live-status"]')).trim();
+        assert.ok(liveAfterAdd.includes("350ms"), `latency-${colorScheme}: live status must announce latency completion (${liveAfterAdd})`);
+
+        await page.click("#nav-cart");
+        await page.waitForFunction(() => document.documentElement.dataset.labState === "ready", { timeout: 5000 });
+
+        // Confirm Order delayed deterministically (~350ms) -> clean receipt
+        const tOrder = Date.now();
+        await page.click("#place-order-btn");
+        await page.waitForSelector("#order-confirmation:not(.hidden)", { timeout: 5000 });
+        const orderElapsed = Date.now() - tOrder;
+        assert.ok(orderElapsed >= 280 && orderElapsed < 5000, `latency-${colorScheme}: Confirm Order delay out of bounds (${orderElapsed}ms)`);
+        assert.match((await page.textContent("#order-id")).trim(), /^ORD-[A-Z2-9]{8}$/);
+        assert.strictEqual((await page.textContent("#order-total")).trim(), "$149.00");
+
+        // Reload preserves localStorage lab mode until explicit reset
+        await page.reload({ waitUntil: "networkidle" });
+        assert.strictEqual(await page.evaluate(() => localStorage.getItem("automatest_lab_mode")), "latency");
+        assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.labMode), "latency");
+
+        // 48px dismiss/reset control cleanly disables lab mode, strips ?lab=, and never injects #lab-retry-alert
+        await page.click('[data-testid="lab-reset-btn"]');
+        const afterReset = await page.evaluate(() => ({
+          mode: document.documentElement.dataset.labMode ?? null,
+          stored: localStorage.getItem("automatest_lab_mode"),
+          search: window.location.search,
+          bannerHidden: document.querySelector('[data-testid="lab-banner"]').classList.contains("hidden"),
+          hasRetryAlert: Boolean(document.getElementById("lab-retry-alert"))
+        }));
+        assert.strictEqual(afterReset.mode, null, `latency-${colorScheme}: reset must clear data-lab-mode`);
+        assert.strictEqual(afterReset.stored, null, `latency-${colorScheme}: reset must clear automatest_lab_mode`);
+        assert.ok(!afterReset.search.includes("lab="), `latency-${colorScheme}: reset must strip ?lab= query param`);
+        assert.strictEqual(afterReset.bannerHidden, true, `latency-${colorScheme}: reset must hide lab banner`);
+        assert.strictEqual(afterReset.hasRetryAlert, false, `latency-${colorScheme}: reset must not inject #lab-retry-alert`);
+
+        await page.reload({ waitUntil: "networkidle" });
+        assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.labMode ?? null), null);
+        await assertClsWithinBudget(page, `Wait-Lab latency-${colorScheme}`, 0.01);
+        collector.assertClean(`Wait-Lab latency-${colorScheme}`);
+      } finally {
+        await ctx.close();
+      }
+    }
+  }
+
+  // 1b. ?lab=off query reset & 375px mobile Wait-Lab banner overflow check
+  {
+    const ctx = await browser.newContext({ viewport: { width: 375, height: 812 }, colorScheme: "dark" });
+    await installClsObserver(ctx);
+    const page = await ctx.newPage();
+    const collector = attachErrorCollectors(page);
+    try {
+      await page.goto(`${baseUrl}/?lab=latency`, { waitUntil: "networkidle" });
+      await assertLabBannerCaliberContract(page, "dark", "Latency", "mobile-375-latency");
+      await assertNoHorizontalOverflow(page, "mobile-375-latency login");
+      await loginAs(page, DEMO_STUDENT_EMAIL, DEMO_STUDENT_PASS);
+      await page.waitForFunction(() => document.documentElement.dataset.labState === "ready", { timeout: 5000 });
+      await assertNoHorizontalOverflow(page, "mobile-375-latency catalog");
+      assert.strictEqual(await page.evaluate(() => localStorage.getItem("automatest_lab_mode")), "latency");
+
+      // ?lab=off cleanly disables persisted Wait-Lab mode
+      await page.goto(`${baseUrl}/?lab=off`, { waitUntil: "networkidle" });
+      const offState = await page.evaluate(() => ({
+        mode: document.documentElement.dataset.labMode ?? null,
+        stored: localStorage.getItem("automatest_lab_mode"),
+        bannerHidden: document.querySelector('[data-testid="lab-banner"]').classList.contains("hidden")
+      }));
+      assert.strictEqual(offState.mode, null, "?lab=off must leave data-lab-mode unset");
+      assert.strictEqual(offState.stored, null, "?lab=off must clear automatest_lab_mode");
+      assert.strictEqual(offState.bannerHidden, true, "?lab=off must keep lab banner hidden");
+      await assertClsWithinBudget(page, "Wait-Lab mobile-375 + ?lab=off", 0.01);
+      collector.assertClean("Wait-Lab mobile-375 + ?lab=off");
+    } finally {
+      await ctx.close();
+    }
+  }
+
+  // 2. ?lab=stale-dom: deterministic DOM node replacement detaches old ElementHandle + preserves focus + recovers to receipt
+  {
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
+    await installClsObserver(ctx);
+    const page = await ctx.newPage();
+    const collector = attachErrorCollectors(page);
+    try {
+      await page.goto(`${baseUrl}/?lab=stale-dom`, { waitUntil: "networkidle" });
+      await assertLabBannerCaliberContract(page, "dark", "Stale DOM", "stale-dom");
+
+      // Invalid login must NOT mutate hidden #product-grid or increment data-lab-dom-generation
+      await page.fill("#username", DEMO_STUDENT_EMAIL);
+      await page.fill("#password", "WrongPass!");
+      await page.click("#login-btn");
+      await page.waitForSelector("#login-error:not(.hidden)");
+      await page.waitForTimeout(240);
+      assert.strictEqual(
+        await page.evaluate(() => document.documentElement.dataset.labDomGeneration),
+        "0",
+        "stale-dom: invalid login must not bump data-lab-dom-generation"
+      );
+
+      await loginAs(page, DEMO_STUDENT_EMAIL, DEMO_STUDENT_PASS);
+      await page.waitForFunction(
+        () => Number(document.documentElement.dataset.labDomGeneration || "0") >= 1 && document.documentElement.dataset.labState === "ready",
+        { timeout: 5000 }
+      );
+
+      // Atomically trigger nav-products refresh, focus button, and capture pre-refresh handle in one evaluateHandle (zero race!)
+      const preGen = await page.evaluate(() => Number(document.documentElement.dataset.labDomGeneration || "0"));
+      const staleBtnHandle = await page.evaluateHandle(() => {
+        document.getElementById("nav-products").click();
+        const btn = document.getElementById("add-mechanical-keyboard");
+        btn.focus();
+        return btn;
+      });
+      await page.waitForFunction(
+        (prev) => Number(document.documentElement.dataset.labDomGeneration || "0") > prev && document.documentElement.dataset.labState === "ready",
+        preGen,
+        { timeout: 5000 }
+      );
+
+      // Prove genuine stale-DOM detachment on captured handle AND WCAG 2.4.3 focus restoration on fresh button
+      const oldConnected = await staleBtnHandle.evaluate((el) => el.isConnected);
+      assert.strictEqual(oldConnected, false, "stale-dom: original button ElementHandle must be detached after DOM refresh");
+      await staleBtnHandle.dispose();
+      const restoredFocusId = await page.evaluate(() => document.activeElement && document.activeElement.id);
+      assert.strictEqual(restoredFocusId, "add-mechanical-keyboard", "stale-dom: focus must restore to fresh #add-mechanical-keyboard after DOM refresh");
+
+      // Re-locate fresh button and verify event delegation + full checkout still works cleanly
+      await page.click("#add-mechanical-keyboard");
+      assert.strictEqual((await page.textContent("#cart-badge")).trim(), "1");
+      const catalogGen = await page.evaluate(() => Number(document.documentElement.dataset.labDomGeneration || "0"));
+
+      await page.click("#nav-cart");
+      await page.waitForFunction(
+        (prevGen) => Number(document.documentElement.dataset.labDomGeneration || "0") > prevGen && document.documentElement.dataset.labState === "ready",
+        catalogGen,
+        { timeout: 5000 }
+      );
+      const cartItemGen = await page.getAttribute('[data-testid="cart-item-mechanical-keyboard"]', "data-lab-generation");
+      assert.ok(Number(cartItemGen) > catalogGen, "stale-dom: cart item must carry incremented data-lab-generation");
+
+      await page.click("#place-order-btn");
+      await page.waitForSelector("#order-confirmation:not(.hidden)", { timeout: 5000 });
+      assert.match((await page.textContent("#order-id")).trim(), /^ORD-[A-Z2-9]{8}$/);
+      assert.strictEqual((await page.textContent("#order-total")).trim(), "$149.00");
+      const liveText = (await page.textContent('[data-testid="lab-live-status"]')).trim();
+      assert.ok(liveText.includes("DOM refreshed"), `stale-dom: live status must announce DOM refresh (${liveText})`);
+
+      await assertClsWithinBudget(page, "Wait-Lab stale-dom", 0.01);
+      await page.click('[data-testid="lab-reset-btn"]');
+      const staleReset = await page.evaluate(() => ({
+        mode: document.documentElement.dataset.labMode ?? null,
+        stored: localStorage.getItem("automatest_lab_mode"),
+        bannerHidden: document.querySelector('[data-testid="lab-banner"]').classList.contains("hidden"),
+        hasRetryAlert: Boolean(document.getElementById("lab-retry-alert"))
+      }));
+      assert.strictEqual(staleReset.mode, null, "stale-dom: reset must clear data-lab-mode");
+      assert.strictEqual(staleReset.stored, null, "stale-dom: reset must clear automatest_lab_mode");
+      assert.strictEqual(staleReset.bannerHidden, true, "stale-dom: reset must hide banner");
+      assert.strictEqual(staleReset.hasRetryAlert, false, "stale-dom: reset must not inject #lab-retry-alert");
+      collector.assertClean("Wait-Lab stale-dom");
+    } finally {
+      await ctx.close();
+    }
+  }
+
+  // 3. ?lab=retry-once: real HTTP 429 on 1st checkout click -> accessible alert + WCAG audit -> HTTP 200 on retry -> receipt -> 2nd order cycle -> reset
+  {
+    const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: "dark" });
+    await installClsObserver(ctx);
+    const page = await ctx.newPage();
+    const collector = attachErrorCollectors(page, { allowRetryOnce429: true });
+    const retryResponses = [];
+    page.on("response", (res) => {
+      if (res.url().includes("/__lab/retry-once")) {
+        retryResponses.push({
+          status: res.status(),
+          retryAfter: res.headers()["retry-after"] || null
+        });
+      }
+    });
+    try {
+      await page.goto(`${baseUrl}/?lab=retry-once`, { waitUntil: "networkidle" });
+      await assertLabBannerCaliberContract(page, "dark", "429 Retry-Once", "retry-once");
+      await loginAs(page, DEMO_STUDENT_EMAIL, DEMO_STUDENT_PASS);
+      await page.click("#add-mechanical-keyboard");
+      await page.click("#nav-cart");
+
+      // Attempt 1 -> real HTTP 429 with Retry-After: 1
+      await page.click("#place-order-btn");
+      await page.waitForSelector('[data-testid="lab-retry-alert"]:not(.hidden)', { timeout: 5000 });
+      await auditComputedWcagContrast(page, "dark", "retry-once-429-alert-visible");
+      const firstAttempt = await page.evaluate(() => ({
+        state: document.documentElement.dataset.labState,
+        httpStatus: document.documentElement.dataset.labHttpStatus,
+        alertText: document.querySelector('[data-testid="lab-retry-alert"]').textContent.trim(),
+        confirmHidden: document.getElementById("order-confirmation").classList.contains("hidden"),
+        liveText: document.querySelector('[data-testid="lab-live-status"]').textContent.trim()
+      }));
+      assert.strictEqual(firstAttempt.state, "retry-required", "retry-once #1 must enter retry-required state");
+      assert.strictEqual(firstAttempt.httpStatus, "429", "retry-once #1 must record HTTP 429");
+      assert.ok(firstAttempt.alertText.includes("429"), `retry-once #1 alert must mention 429 (${firstAttempt.alertText})`);
+      assert.strictEqual(firstAttempt.confirmHidden, true, "retry-once #1 must not confirm order yet");
+      assert.ok(firstAttempt.liveText.includes("429"), `retry-once #1 live status must mention 429 (${firstAttempt.liveText})`);
+
+      // Attempt 2 -> real HTTP 200 -> alert cleared -> clean receipt confirmation
+      await page.click("#place-order-btn");
+      await page.waitForSelector("#order-confirmation:not(.hidden)", { timeout: 5000 });
+      assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.labHttpStatus), "200");
+      assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.labState), "ready");
+      assert.strictEqual(await page.evaluate(() => document.querySelector('[data-testid="lab-retry-alert"]').classList.contains("hidden")), true);
+      assert.match((await page.textContent("#order-id")).trim(), /^ORD-[A-Z2-9]{8}$/);
+      assert.strictEqual((await page.textContent("#order-total")).trim(), "$149.00");
+
+      // Second independent order cycle must also hit 429 once then recover on 200 (session rotation)
+      await page.click("#nav-products");
+      await page.click("#add-wireless-mouse");
+      await page.click("#nav-cart");
+      await page.click("#place-order-btn");
+      await page.waitForSelector('[data-testid="lab-retry-alert"]:not(.hidden)', { timeout: 5000 });
+      await page.click("#place-order-btn");
+      await page.waitForSelector("#order-confirmation:not(.hidden)", { timeout: 5000 });
+      assert.strictEqual((await page.textContent("#order-total")).trim(), "$89.00");
+      assert.deepStrictEqual(
+        retryResponses,
+        [
+          { status: 429, retryAfter: "1" },
+          { status: 200, retryAfter: null },
+          { status: 429, retryAfter: "1" },
+          { status: 200, retryAfter: null }
+        ],
+        `retry-once must observe 429->200 across both order cycles (got ${JSON.stringify(retryResponses)})`
+      );
+
+      // Clean reset restores instant 1-click checkout without HTTP 429
+      await assertClsWithinBudget(page, "Wait-Lab retry-once", 0.01);
+      await page.click('[data-testid="lab-reset-btn"]');
+      assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.labMode ?? null), null);
+      assert.strictEqual(await page.evaluate(() => localStorage.getItem("automatest_lab_mode")), null);
+      assert.strictEqual(await page.evaluate(() => document.querySelector('[data-testid="lab-banner"]').classList.contains("hidden")), true);
+      await page.click("#nav-products");
+      await page.click("#add-desk-mat");
+      await page.click("#nav-cart");
+      await page.click("#place-order-btn");
+      await page.waitForSelector("#order-confirmation:not(.hidden)", { timeout: 5000 });
+      assert.strictEqual((await page.textContent("#order-total")).trim(), "$39.00");
+      assert.strictEqual(retryResponses.length, 4, "Reset retry-once mode must not call /__lab/retry-once again");
+      collector.assertClean("Wait-Lab retry-once");
+    } finally {
+      await ctx.close();
+    }
+  }
+
+  console.log("PASS [Suite 6 / #25]: Opt-In Wait-Lab Presets (fast default, ?lab=latency, ?lab=stale-dom, ?lab=retry-once HTTP 429, Caliber v2.1 banner, CLS <= 0.01 & Clean Reset)");
+}
+
 async function main() {
   const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined;
   const externalBaseUrl = (process.env.SHOP_BASE_URL || "").trim().replace(/\/+$/, "");
@@ -1220,6 +1809,7 @@ async function main() {
     await runCaliberUxSuite(browser, baseUrl);
     await runThemeToggleAndContrastSuite(browser, baseUrl);
     await runFullJourneySuite(browser, baseUrl);
+    await runWaitLabSuite(browser, baseUrl);
     if (!externalBaseUrl) {
       await runBenchmarkDeterminismSuite(browser, baseUrl);
     }
