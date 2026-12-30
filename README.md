@@ -1,66 +1,61 @@
 <div align="center">
-  <a href="https://www.automatest.org/">
-    <picture>
-      <source media="(prefers-color-scheme: dark)" srcset="./assets/brand/automatest-lockup-dark.svg">
-      <source media="(prefers-color-scheme: light)" srcset="./assets/brand/automatest-lockup-light.svg">
-      <img alt="Automatest" src="./assets/brand/automatest-lockup-light.svg" width="481" height="120">
-    </picture>
-  </a>
+
+<p align="center">
+  <a href="https://github.com/AutomatestHQ/automatest-shop-demo#gh-light-mode-only"><img src="assets/brand/automatest-lockup-light.svg#gh-light-mode-only" alt="Automatest" width="289" height="72"></a><a href="https://github.com/AutomatestHQ/automatest-shop-demo#gh-dark-mode-only"><img src="assets/brand/automatest-lockup-dark.svg#gh-dark-mode-only" alt="Automatest" width="289" height="72"></a>
+</p>
+
+<p align="center">
+  <strong>Zero-dependency Java 25 demo shop.</strong><br>
+  Instant-starting e-commerce SUT with client-side <code>localStorage</code> state and deterministic selectors for pure Selenium WebDriver and CI grids.
+</p>
+
+<p align="center">
+  <a href="https://github.com/AutomatestHQ/automatest-shop-demo/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/AutomatestHQ/automatest-shop-demo/ci.yml?branch=main&style=flat-square&labelColor=0F172A&label=ci" alt="CI"></a>
+  <a href="https://github.com/AutomatestHQ/automatest-shop-demo/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/java-25%20%C2%B7%20Zero%20Deps-005596?style=flat-square&labelColor=0F172A" alt="Java 25 Zero Dependencies"></a>
+  <a href="https://www.automatest.org/"><img src="https://img.shields.io/badge/design-Caliber%20v2.1-C4162A?style=flat-square&labelColor=0F172A" alt="Caliber v2.1"></a>
+  <a href="https://www.automatest.org/"><img src="https://img.shields.io/badge/website-automatest.org-00335C?style=flat-square&labelColor=0F172A" alt="automatest.org"></a>
+</p>
+
+<p align="center">
+  <a href="docs/media/hero-light.gif#gh-light-mode-only"><img src="docs/media/hero-light.gif#gh-light-mode-only" alt="Automatest Demo Shop live workflow demo" width="820" height="461"></a><a href="docs/media/hero-dark.gif#gh-dark-mode-only"><img src="docs/media/hero-dark.gif#gh-dark-mode-only" alt="Automatest Demo Shop live workflow demo" width="820" height="461"></a>
+</p>
+
 </div>
 
-# Automatest Demo Shop (`automatest-shop-demo`)
+## Quickstart
 
-A zero-dependency, instant-starting **Java 25** demo e-commerce web application built specifically for **pure Selenium WebDriver** practice and CI grid automation.
+### Deterministic (1-liner)
 
-- **100% Browser `window.localStorage` State:** Authentication (`automatest_user`), shopping cart (`automatest_cart`), and order history (`automatest_orders`) run entirely in client-side JavaScript—with **zero backend REST cart/order APIs**—so every test exercises real browser UI interactions and `JavascriptExecutor` / storage techniques.
-- **Deterministic Selectors & Scroll Fold:** Every interactive element exposes stable `id` and `data-testid` attributes across a 12-item hardware catalog engineered so bottom rows sit below the `1920x1080` fold.
-- **Zero External Runtime Dependencies:** Powered solely by the JDK standard `com.sun.net.httpserver.HttpServer` (`jdk.httpserver`), producing a tiny, permanently stable executable JAR.
-
----
-
-## Quick Start
-
-### Option 1 — Run the Release JAR Directly (Recommended for Students)
-
-Requires **Java 25+**:
+Requires **Java 25+**. Open **http://localhost:8080** (health probe: **http://localhost:8080/health**):
 
 ```bash
-curl -fL -o automatest-shop-demo.jar \
-  https://github.com/AutomatestHQ/automatest-shop-demo/releases/download/v1.0.0/automatest-shop-demo.jar
-
-java -jar automatest-shop-demo.jar
+curl -fL -o automatest-shop-demo.jar https://github.com/AutomatestHQ/automatest-shop-demo/releases/download/v1.0.0/automatest-shop-demo.jar && java -jar automatest-shop-demo.jar
 ```
 
-Open **http://localhost:8080** (health probe: **http://localhost:8080/health**).
+<details>
+<summary>Port options, Docker &amp; build from source</summary>
 
-#### Customizing the Port
+Port resolution priority on `0.0.0.0:<port>`: `-Dport=<N>` > `PORT` env var > `--port <N>` CLI flag > `8080`.
 
-The server binds `0.0.0.0:<port>` using the following resolution priority:
-
-1. `-Dport=<N>` (`java -Dport=9090 -jar automatest-shop-demo.jar` or `java -jar automatest-shop-demo.jar -Dport=9090`)
-2. `PORT` environment variable (`PORT=9090 java -jar automatest-shop-demo.jar`)
-3. `--port <N>` CLI flag (`java -jar automatest-shop-demo.jar --port 9090`)
-4. Default: `8080`
-
-### Option 2 — Run with Docker (Local or Selenium Grid Compose)
+**Docker / Selenium Grid Compose** (service name `demo-app`, URL `http://demo-app:8080`):
 
 ```bash
-docker build -t automatest-shop-demo .
-docker run --rm -p 8080:8080 automatest-shop-demo
+docker build -t automatest-shop-demo . && docker run --rm -p 8080:8080 automatest-shop-demo
 ```
 
-Inside a Docker Compose network (for example alongside Selenium Grid), name the service `demo-app` and point tests to `http://demo-app:8080`.
-
-### Option 3 — Build from Source
-
-Requires **JDK 25** and **Apache Maven 3.9+**:
+**Build from source** (JDK 25 + Apache Maven 3.9+):
 
 ```bash
-mvn clean verify package
-java -jar target/automatest-shop-demo.jar
+mvn clean verify package && java -jar target/automatest-shop-demo.jar
 ```
 
----
+</details>
+
+### Agentic (1-liner)
+
+```text
+Inspect my Java version, download the v1.0.0 release JAR from https://github.com/AutomatestHQ/automatest-shop-demo, start it on port 8080 (or an available port), and verify GET /health returns status UP before shutting it down cleanly.
+```
 
 ## Test Credentials
 
