@@ -24,6 +24,15 @@ public final class ShopDemoServer {
     public static final String HEALTH_JSON =
             "{\"status\":\"UP\",\"app\":\"automatest-shop-demo\",\"version\":\"1.0.0\"}";
 
+    public static final String CONTENT_SECURITY_POLICY =
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; "
+                    + "font-src 'self'; connect-src 'self'; object-src 'none'; "
+                    + "base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
+    public static final String X_CONTENT_TYPE_OPTIONS = "nosniff";
+    public static final String REFERRER_POLICY = "no-referrer";
+    public static final String X_FRAME_OPTIONS = "DENY";
+    public static final String PERMISSIONS_POLICY = "camera=(), microphone=(), geolocation=()";
+
     static final String RUNTIME_SCRIPT_PATH = "/__benchmark/runtime.js";
     static final String READY_PATH = "/__benchmark/ready";
     static final String RESET_PATH = "/__benchmark/reset";
@@ -39,6 +48,7 @@ public final class ShopDemoServer {
     private final byte[] indexHtmlBytes;
     private final byte[] stylesCssBytes;
     private final byte[] appJsBytes;
+    private final byte[] themeJsBytes;
     private final byte[] faviconSvgBytes;
     private final byte[] caliberDuoCssBytes;
     private final byte[] caliberDisplayBoldBytes;
@@ -61,6 +71,7 @@ public final class ShopDemoServer {
         this.rawIndexHtmlBytes = loadClasspathAsset("/static/index.html");
         this.stylesCssBytes = loadClasspathAsset("/static/styles.css");
         this.appJsBytes = loadClasspathAsset("/static/app.js");
+        this.themeJsBytes = loadClasspathAsset("/static/theme.js");
         this.faviconSvgBytes = loadClasspathAsset("/static/favicon.svg");
         this.caliberDuoCssBytes = loadClasspathAsset("/static/fonts/caliber-duo.css");
         this.caliberDisplayBoldBytes = loadClasspathAsset("/static/fonts/CaliberDisplay-Bold.woff2");
@@ -220,6 +231,13 @@ public final class ShopDemoServer {
                         200,
                         "application/javascript; charset=utf-8",
                         appJsBytes,
+                        method
+                );
+                case "/theme.js" -> sendBytes(
+                        exchange,
+                        200,
+                        "application/javascript; charset=utf-8",
+                        themeJsBytes,
                         method
                 );
                 case RUNTIME_SCRIPT_PATH -> handleRuntimeScript(exchange, method, rawQuery);
@@ -554,6 +572,11 @@ public final class ShopDemoServer {
     ) throws IOException {
         exchange.getResponseHeaders().set("Content-Type", contentType);
         exchange.getResponseHeaders().set("Cache-Control", "no-store");
+        exchange.getResponseHeaders().set("Content-Security-Policy", CONTENT_SECURITY_POLICY);
+        exchange.getResponseHeaders().set("X-Content-Type-Options", X_CONTENT_TYPE_OPTIONS);
+        exchange.getResponseHeaders().set("Referrer-Policy", REFERRER_POLICY);
+        exchange.getResponseHeaders().set("X-Frame-Options", X_FRAME_OPTIONS);
+        exchange.getResponseHeaders().set("Permissions-Policy", PERMISSIONS_POLICY);
         if ("HEAD".equalsIgnoreCase(method)) {
             exchange.sendResponseHeaders(status, -1);
             return;

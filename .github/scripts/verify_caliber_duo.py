@@ -1170,6 +1170,112 @@ def verify_styles_css_tokens(styles_css: str) -> set[str]:
     return var_refs
 
 
+_DARK_TEXT_PROPS = frozenset(
+    {
+        "color",
+        "caret-color",
+        "text-decoration-color",
+        "-webkit-text-fill-color",
+        "--text-primary",
+        "--text-heading",
+        "--text-muted",
+        "--text-subtle",
+        "--nav-fg",
+        "--nav-tag-fg",
+        "--nav-btn-fg",
+        "--nav-logout-fg",
+        "--danger-fg",
+        "--add-btn-fg",
+        "--brand-pill-fg",
+        "--status-ok-fg",
+    }
+)
+
+
+def _selector_is_root_data_theme(prelude: Sequence[ComponentValue], expected: str) -> bool:
+    """Match exact `:root[data-theme="light"]` or `:root[data-theme="dark"]`."""
+    trimmed = _trim_ws(prelude)
+    if len(trimmed) != 3:
+        return False
+    if not (
+        isinstance(trimmed[0], Token)
+        and trimmed[0].kind == "COLON"
+        and isinstance(trimmed[1], Token)
+        and trimmed[1].kind == "IDENT"
+        and _ascii_lower(trimmed[1].value) == "root"
+        and isinstance(trimmed[2], SimpleBlock)
+        and trimmed[2].token == "["
+    ):
+        return False
+    inner = _strip_ws(trimmed[2].values)
+    return (
+        len(inner) == 3
+        and isinstance(inner[0], Token)
+        and inner[0].kind == "IDENT"
+        and _ascii_lower(inner[0].value) == "data-theme"
+        and isinstance(inner[1], Token)
+        and inner[1].kind == "DELIM"
+        and inner[1].value == "="
+        and isinstance(inner[2], Token)
+        and inner[2].kind in ("STRING", "IDENT")
+        and _ascii_lower(inner[2].value) == expected
+    )
+
+
+def _is_dark_theme_attr_block(block: SimpleBlock) -> bool:
+    """Match [data-theme="dark"] (including case flags and CSS attribute substring operators)."""
+    if block.token != "[":
+        return False
+    inner = _strip_ws(block.values)
+    if len(inner) < 3:
+        return False
+    if not (
+        isinstance(inner[0], Token)
+        and inner[0].kind == "IDENT"
+        and _ascii_lower(inner[0].value) == "data-theme"
+    ):
+        return False
+    idx = 1
+    if (
+        idx + 1 < len(inner)
+        and isinstance(inner[idx], Token)
+        and inner[idx].kind == "DELIM"
+        and inner[idx].value in ("~", "|", "^", "$", "*")
+        and isinstance(inner[idx + 1], Token)
+        and inner[idx + 1].kind == "DELIM"
+        and inner[idx + 1].value == "="
+    ):
+        idx += 2
+    elif isinstance(inner[idx], Token) and inner[idx].kind == "DELIM" and inner[idx].value == "=":
+        idx += 1
+    else:
+        return False
+    if idx >= len(inner):
+        return False
+    val_tok = inner[idx]
+    return (
+        isinstance(val_tok, Token)
+        and val_tok.kind in ("STRING", "IDENT")
+        and _ascii_lower(val_tok.value) == "dark"
+    )
+
+
+def _prelude_has_dark_theme_attr(values: Sequence[ComponentValue]) -> bool:
+    """Return True if any positive selector fragment targets [data-theme="dark"]."""
+    for item in values:
+        if isinstance(item, SimpleBlock):
+            if _is_dark_theme_attr_block(item):
+                return True
+            if _prelude_has_dark_theme_attr(item.values):
+                return True
+        elif isinstance(item, FunctionBlock):
+            if _ascii_lower(item.name) == "not":
+                continue
+            if _prelude_has_dark_theme_attr(item.values):
+                return True
+    return False
+
+
 def verify_styles_css_dark_mode(styles_css: str) -> list[str]:
     """Verify dark-mode palette invariants in styles.css using the CSS Syntax L3 parser."""
     rules = parse_stylesheet(styles_css)
@@ -1177,6 +1283,7 @@ def verify_styles_css_dark_mode(styles_css: str) -> list[str]:
     var_refs: set[str] = set()
     dark_accent_override = False
     dark_hex_violation_seen = False
+    dark_sapphire_text_violation_seen = False
 
     def _check_decls(
         decls: Sequence[tuple[str, list[ComponentValue]]],
@@ -1184,13 +1291,23 @@ def verify_styles_css_dark_mode(styles_css: str) -> list[str]:
         in_dark: bool,
         in_exact_dark_root: bool,
     ) -> None:
-        nonlocal dark_accent_override, dark_hex_violation_seen
+        nonlocal dark_accent_override, dark_hex_violation_seen, dark_sapphire_text_violation_seen
         for prop_name, val_tokens in decls:
             _collect_var_refs(val_tokens, var_refs)
             has_forbidden_navy = _contains_forbidden_color(val_tokens, "00335c", (0, 51, 92))
             if in_dark and has_forbidden_navy and not dark_hex_violation_seen:
                 dark_hex_violation_seen = True
                 violations.append("styles.css: forbidden #00335C inside dark-mode block")
+            if (
+                in_dark
+                and _ascii_lower(prop_name) in _DARK_TEXT_PROPS
+                and _contains_forbidden_color(val_tokens, "005596", (0, 85, 150))
+                and not dark_sapphire_text_violation_seen
+            ):
+                dark_sapphire_text_violation_seen = True
+                violations.append(
+                    f"styles.css: forbidden raw #005596 text color on {prop_name} inside dark-mode block"
+                )
             if in_exact_dark_root and prop_name == "--accent-hover" and not has_forbidden_navy:
                 dark_accent_override = True
 
@@ -1243,17 +1360,19 @@ def verify_styles_css_dark_mode(styles_css: str) -> list[str]:
                     )
             else:
                 is_root = _is_root_selector(rule.prelude)
+                is_dark_attr = _prelude_has_dark_theme_attr(rule.prelude)
+                next_dark = in_dark or is_dark_attr
                 decls, nested = _parse_decl_and_nested_rules(rule.block, "style rule")
                 _check_decls(
                     decls,
-                    in_dark=in_dark,
+                    in_dark=next_dark,
                     in_exact_dark_root=in_exact_dark and is_root,
                 )
                 _walk(
                     nested,
                     is_top_level=False,
                     in_style_rule=True,
-                    in_dark=in_dark,
+                    in_dark=next_dark,
                     in_exact_dark=False,
                     in_top_level_root=is_top_level and is_root,
                 )
@@ -1268,6 +1387,252 @@ def verify_styles_css_dark_mode(styles_css: str) -> list[str]:
     )
     if "--accent-hover" in var_refs and not dark_accent_override:
         violations.append("styles.css: dark-mode must override --accent-hover away from #00335C")
+    return violations
+
+
+_RawColorVal = Union[str, tuple[str, str], None]
+
+
+def _parse_alpha_token(tok: ComponentValue) -> float | None:
+    if not isinstance(tok, Token):
+        return None
+    if tok.kind == "PERCENTAGE":
+        return float(tok.value) / 100.0
+    if tok.kind == "NUMBER":
+        return float(tok.value)
+    return None
+
+
+def _parse_color_or_var(val_tokens: Sequence[ComponentValue]) -> _RawColorVal:
+    """Parse an opaque CSS color (#RGB/#RRGGBB/#RRGGBBAA/rgb()/rgba()) or var(--x); else None."""
+    items = _strip_ws(val_tokens)
+    if len(items) != 1:
+        return None
+    tok = items[0]
+    if isinstance(tok, Token) and tok.kind == "HASH":
+        hv = _ascii_lower(tok.value)
+        if not all(c in "0123456789abcdef" for c in hv):
+            return None
+        if len(hv) == 3:
+            return f"#{hv[0]*2}{hv[1]*2}{hv[2]*2}"
+        if len(hv) == 4 and hv[3] == "f":
+            return f"#{hv[0]*2}{hv[1]*2}{hv[2]*2}"
+        if len(hv) == 6:
+            return f"#{hv}"
+        if len(hv) == 8 and hv[6:] == "ff":
+            return f"#{hv[:6]}"
+        return None
+    if isinstance(tok, FunctionBlock):
+        fname = _ascii_lower(tok.name)
+        if fname == "var":
+            args = _strip_ws(tok.values)
+            if (
+                len(args) == 1
+                and isinstance(args[0], Token)
+                and args[0].kind == "IDENT"
+                and args[0].value.startswith("--")
+            ):
+                return ("var", args[0].value)
+            return None
+        if fname in ("rgb", "rgba"):
+            args = [
+                v
+                for v in _strip_ws(tok.values)
+                if not (
+                    isinstance(v, Token)
+                    and (v.kind == "COMMA" or (v.kind == "DELIM" and v.value == "/"))
+                )
+            ]
+            if len(args) not in (3, 4):
+                return None
+            r = _parse_rgb_channel(args[0])
+            g = _parse_rgb_channel(args[1])
+            b = _parse_rgb_channel(args[2])
+            if r is None or g is None or b is None:
+                return None
+            if len(args) == 4:
+                a = _parse_alpha_token(args[3])
+                if a is None or a < 0.999:
+                    return None
+            return f"#{r:02x}{g:02x}{b:02x}"
+    return None
+
+
+def _resolve_color_tokens(raw_tokens: dict[str, _RawColorVal]) -> dict[str, str | None]:
+    """Resolve var(--...) references within a merged token map (fail closed on cycles/unknowns)."""
+    resolved: dict[str, str | None] = {}
+
+    def _resolve_one(key: str, seen: set[str]) -> str | None:
+        if key in resolved:
+            return resolved[key]
+        if key in seen or key not in raw_tokens:
+            return None
+        val = raw_tokens[key]
+        if val is None or isinstance(val, str):
+            resolved[key] = val
+            return val
+        _, ref = val
+        out = _resolve_one(ref, seen | {key})
+        resolved[key] = out
+        return out
+
+    for k in raw_tokens:
+        _resolve_one(k, set())
+    return resolved
+
+
+def _relative_luminance(hex_color: str) -> float:
+    h = hex_color.lstrip("#")
+    r, g, b = (int(h[i : i + 2], 16) / 255.0 for i in (0, 2, 4))
+
+    def _lin(c: float) -> float:
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+
+
+def wcag_contrast_ratio(hex_a: str, hex_b: str) -> float:
+    """Compute WCAG 2.2 relative luminance contrast ratio between two #RRGGBB colors."""
+    la = _relative_luminance(hex_a)
+    lb = _relative_luminance(hex_b)
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+def verify_styles_css_contrast_parity(styles_css: str) -> list[str]:
+    """Verify Caliber v2.1 Light/Dark theme parity and WCAG 2.2 AA / SC 1.4.11 token contrast."""
+    rules = parse_stylesheet(styles_css)
+    violations: list[str] = []
+
+    light_root: dict[str, _RawColorVal] = {}
+    light_attr: dict[str, _RawColorVal] = {}
+    dark_media: dict[str, _RawColorVal] = {}
+    dark_attr: dict[str, _RawColorVal] = {}
+    has_light_attr = False
+    has_dark_attr = False
+
+    def _capture_vars(decls: Sequence[tuple[str, list[ComponentValue]]], target: dict[str, _RawColorVal]) -> None:
+        for prop, val_tokens in decls:
+            if not prop.startswith("--"):
+                continue
+            # Always overwrite so non-color/unparseable overrides fail closed instead of keeping stale values.
+            target[prop] = _parse_color_or_var(val_tokens)
+
+    for rule in rules:
+        if isinstance(rule, QualifiedRule):
+            if _is_root_selector(rule.prelude):
+                decls, _ = _parse_decl_and_nested_rules(rule.block, ":root")
+                _capture_vars(decls, light_root)
+            elif _selector_is_root_data_theme(rule.prelude, "light"):
+                has_light_attr = True
+                decls, _ = _parse_decl_and_nested_rules(rule.block, ':root[data-theme="light"]')
+                _capture_vars(decls, light_attr)
+            elif _selector_is_root_data_theme(rule.prelude, "dark"):
+                has_dark_attr = True
+                decls, _ = _parse_decl_and_nested_rules(rule.block, ':root[data-theme="dark"]')
+                _capture_vars(decls, dark_attr)
+        elif isinstance(rule, AtRule) and _is_exact_dark_media(rule) and rule.block is not None:
+            for inner in _parse_rule_list(rule.block.values):
+                if isinstance(inner, QualifiedRule) and _is_root_selector(inner.prelude):
+                    decls, _ = _parse_decl_and_nested_rules(inner.block, "@media dark :root")
+                    _capture_vars(decls, dark_media)
+
+    if not has_light_attr:
+        violations.append('styles.css: missing :root[data-theme="light"] explicit theme override block')
+    if not has_dark_attr:
+        violations.append('styles.css: missing :root[data-theme="dark"] explicit theme override block')
+
+    light_default = _resolve_color_tokens(light_root)
+    light_under_dark_media = _resolve_color_tokens({**light_root, **dark_media, **light_attr})
+    dark_media_effective = _resolve_color_tokens({**light_root, **dark_media})
+    dark_attr_effective = _resolve_color_tokens({**light_root, **dark_attr})
+    dark_attr_under_dark_media = _resolve_color_tokens({**light_root, **dark_media, **dark_attr})
+
+    # Exact Caliber v2.1 palette invariants across all real CSS cascade combinations
+    for label, tokens in (
+        ("light :root", light_default),
+        ('light [data-theme="light"] under OS dark', light_under_dark_media),
+    ):
+        if tokens.get("--bg-page") != "#f8fafc":
+            violations.append(f"styles.css: {label} --bg-page must be #F8FAFC (got {tokens.get('--bg-page')!r})")
+        if tokens.get("--surface") != "#ffffff":
+            violations.append(f"styles.css: {label} --surface must be #FFFFFF (got {tokens.get('--surface')!r})")
+        if tokens.get("--primary-btn-bg") != "#005596" or tokens.get("--primary-btn-fg") != "#ffffff":
+            violations.append(f"styles.css: {label} primary button must use #005596 fill with #FFFFFF text")
+
+    for label, tokens in (
+        ("dark @media", dark_media_effective),
+        ('dark [data-theme="dark"]', dark_attr_effective),
+        ('dark [data-theme="dark"] under OS dark', dark_attr_under_dark_media),
+    ):
+        if tokens.get("--bg-page") != "#0f172a":
+            violations.append(f"styles.css: {label} --bg-page must be Stealth Obsidian #0F172A (got {tokens.get('--bg-page')!r})")
+        if tokens.get("--surface") != "#162033":
+            violations.append(f"styles.css: {label} --surface must be Stealth Obsidian #162033 (got {tokens.get('--surface')!r})")
+        if tokens.get("--control-border") != "#64748b":
+            violations.append(f"styles.css: {label} --control-border must be #64748B (3.75:1) (got {tokens.get('--control-border')!r})")
+        if tokens.get("--primary-btn-bg") != "#005596" or tokens.get("--primary-btn-fg") != "#ffffff":
+            violations.append(f"styles.css: {label} primary button must use #005596 fill with #FFFFFF text")
+        for text_prop in (
+            "--text-primary",
+            "--text-heading",
+            "--text-muted",
+            "--text-subtle",
+            "--nav-fg",
+            "--nav-tag-fg",
+            "--nav-btn-fg",
+            "--nav-logout-fg",
+            "--danger-fg",
+            "--add-btn-fg",
+            "--brand-pill-fg",
+        ):
+            if tokens.get(text_prop) == "#005596":
+                violations.append(f"styles.css: {label} {text_prop} must never use raw #005596 text on dark surface")
+
+    # WCAG 2.2 AA (>= 4.5:1 text) and SC 1.4.11 (>= 3.0:1 UI borders) contrast verification
+    text_checks = (
+        ("--text-primary", "--bg-page", 4.5),
+        ("--text-primary", "--surface", 4.5),
+        ("--text-heading", "--surface", 4.5),
+        ("--text-muted", "--bg-page", 4.5),
+        ("--text-muted", "--surface", 4.5),
+        ("--text-subtle", "--bg-page", 4.5),
+        ("--text-subtle", "--surface", 4.5),
+        ("--primary-btn-fg", "--primary-btn-bg", 4.5),
+        ("--add-btn-fg", "--add-btn-bg", 4.5),
+        ("--nav-fg", "--nav-bg", 4.5),
+        ("--nav-tag-fg", "--nav-bg", 4.5),
+        ("--nav-btn-fg", "--nav-btn-bg", 4.5),
+        ("--nav-logout-fg", "--nav-bg", 4.5),
+    )
+    border_checks = (
+        ("--control-border", "--bg-page", 3.0),
+        ("--control-border", "--surface", 3.0),
+        ("--control-border", "--control-bg", 3.0),
+        ("--nav-btn-border", "--nav-bg", 3.0),
+        ("--nav-logout-border", "--nav-bg", 3.0),
+        ("--primary-btn-border", "--surface", 3.0),
+        ("--danger-border", "--surface", 3.0),
+    )
+
+    for theme_label, tokens in (
+        ("light", light_default),
+        ("light-under-dark-media", light_under_dark_media),
+        ("dark-media", dark_media_effective),
+        ("dark-attr", dark_attr_effective),
+        ("dark-attr-under-dark-media", dark_attr_under_dark_media),
+    ):
+        for fg_key, bg_key, min_ratio in text_checks + border_checks:
+            fg = tokens.get(fg_key)
+            bg = tokens.get(bg_key)
+            if fg is None or bg is None:
+                violations.append(f"styles.css: {theme_label} missing or invalid opaque color token for contrast pair ({fg_key}, {bg_key})")
+                continue
+            ratio = wcag_contrast_ratio(fg, bg)
+            if ratio < min_ratio:
+                violations.append(
+                    f"styles.css: {theme_label} contrast {fg_key} ({fg}) vs {bg_key} ({bg}) = {ratio:.2f}:1 < {min_ratio:.1f}:1"
+                )
+
     return violations
 
 
@@ -1534,11 +1899,14 @@ def verify_repo(root: Path = Path(".")) -> str:
     _assert_no_symlink_ancestors(root, styles_rel)
     styles_path = root / styles_rel
     assert styles_path.is_file(), f"Missing {styles_path}"
-    verify_styles_css_tokens(styles_path.read_text(encoding="utf-8"))
+    styles_text = styles_path.read_text(encoding="utf-8")
+    verify_styles_css_tokens(styles_text)
+    contrast_violations = verify_styles_css_contrast_parity(styles_text)
+    assert not contrast_violations, "\n".join(contrast_violations)
 
     return (
         f"Caliber Duo verified ({len(refs)} valid WOFF2 font(s), "
-        f"{len(expected_ttfs)} TTF master(s), 2 mirrored lockup SVGs)."
+        f"{len(expected_ttfs)} TTF master(s), 2 mirrored lockup SVGs, WCAG 2.2 AA/SC 1.4.11 contrast parity)."
     )
 
 

@@ -15,6 +15,11 @@
  *  - #19: Deterministic seeded benchmark controls, latency profiles, transient fault injection,
  *         query-flag opt-in, /__benchmark/{ready,reset,probe,seed-state} hooks, D5+D6 resilience,
  *         and zero-delay default baseline verification.
+ *  - #20: Strict HTTP security headers (CSP, X-Content-Type-Options, Referrer-Policy,
+ *         X-Frame-Options, Permissions-Policy) and containerized storefront browser verification.
+ *  - #21: Persistent Light/Stealth-Obsidian Dark theme toggle, zero-FOWT reload persistence,
+ *         lockup SVG swapping, and computed WCAG 2.2 AA (>= 4.5:1 text) + SC 1.4.11 (>= 3.0:1
+ *         UI borders) contrast audit across all views.
  */
 
 import assert from "node:assert/strict";
@@ -656,11 +661,13 @@ async function runBenchmarkDeterminismSuite(browser, defaultBaseUrl) {
         const hasRenamedUser = !document.getElementById("username") && Boolean(document.querySelector('input[id^="username-"]'));
         const hasLayoutFrame = document.querySelectorAll(".layout-frame").length >= 1;
         const submitText = document.querySelector('button[type="submit"]').textContent.trim();
-        return { hasRenamedUser, hasLayoutFrame, submitText };
+        const navMinHeight = parseFloat(getComputedStyle(document.querySelector(".top-navbar")).minHeight) || 0;
+        return { hasRenamedUser, hasLayoutFrame, submitText, navMinHeight };
       });
       assert.ok(mutationCheck.hasRenamedUser, "D5 must deterministically suffix element IDs");
       assert.ok(mutationCheck.hasLayoutFrame, "D5 must wrap cards in .layout-frame");
       assert.strictEqual(mutationCheck.submitText, "Log In", "D5 must shift 'Sign In' copy to 'Log In'");
+      assert.ok(mutationCheck.navMinHeight >= 96, `D5 constructable stylesheet must apply under strict style-src 'self' CSP (minHeight=${mutationCheck.navMinHeight})`);
 
       // Seed cart & checkout to confirm D6 negative oracle ($89.00 instead of $238.00) with transient retries
       await page.evaluate((storage) => {
@@ -705,17 +712,522 @@ async function runBenchmarkDeterminismSuite(browser, defaultBaseUrl) {
   console.log("PASS [Suite 3 / #19]: Deterministic Benchmark Controls, Fault Injection, Latency Profiles & Test Hooks");
 }
 
+async function runSecurityHeadersSuite(baseUrl) {
+  const endpoints = [
+    "/",
+    "/styles.css",
+    "/app.js",
+    "/theme.js",
+    "/health",
+    "/healthz",
+    "/favicon.svg",
+    "/automatest-lockup-light.svg",
+    "/automatest-lockup-dark.svg"
+  ];
+  for (const ep of endpoints) {
+    const res = await fetch(`${baseUrl}${ep}`);
+    assert.strictEqual(res.status, 200, `Security headers check expected 200 on ${ep}`);
+    const csp = res.headers.get("content-security-policy") || "";
+    for (const directive of [
+      "default-src 'self'",
+      "script-src 'self'",
+      "style-src 'self'",
+      "img-src 'self'",
+      "font-src 'self'",
+      "connect-src 'self'",
+      "object-src 'none'",
+      "base-uri 'none'",
+      "frame-ancestors 'none'",
+      "form-action 'self'"
+    ]) {
+      assert.ok(csp.includes(directive), `${ep}: missing ${directive} in CSP (${csp})`);
+    }
+    assert.ok(!csp.includes("unsafe-inline") && !csp.includes("unsafe-eval"), `${ep}: CSP must forbid unsafe-inline/unsafe-eval`);
+    assert.strictEqual(res.headers.get("x-content-type-options"), "nosniff", `${ep}: missing X-Content-Type-Options: nosniff`);
+    assert.strictEqual(res.headers.get("referrer-policy"), "no-referrer", `${ep}: missing Referrer-Policy`);
+    assert.strictEqual(res.headers.get("x-frame-options"), "DENY", `${ep}: missing X-Frame-Options: DENY`);
+    assert.ok((res.headers.get("permissions-policy") || "").includes("camera=()"), `${ep}: missing Permissions-Policy`);
+  }
+
+  const missing = await fetch(`${baseUrl}/nonexistent-security-probe`);
+  assert.strictEqual(missing.status, 404);
+  assert.strictEqual(missing.headers.get("x-content-type-options"), "nosniff");
+  assert.strictEqual(missing.headers.get("x-frame-options"), "DENY");
+  assert.ok((missing.headers.get("content-security-policy") || "").includes("default-src 'self'"));
+
+  console.log("PASS [Suite 4 / #20]: Strict HTTP Security Headers (CSP, nosniff, Referrer-Policy, X-Frame-Options, Permissions-Policy)");
+}
+
+async function auditComputedWcagContrast(page, expectedTheme, screenLabel) {
+  // Wait for any in-flight CSS color/border transitions (e.g. 140ms .nav-btn active change) to settle.
+  await page.evaluate(async () => {
+    if (typeof document.getAnimations !== "function") return;
+    const transitions = document.getAnimations().filter(
+      (a) => typeof CSSTransition !== "undefined" && a instanceof CSSTransition
+    );
+    await Promise.all(transitions.map((a) => a.finished.catch(() => {})));
+  });
+
+  const report = await page.evaluate((theme) => {
+    function parseRgba(str) {
+      if (!str || str === "transparent" || str === "none") return null;
+      const m = str.match(/rgba?\(\s*([\d.]+)\s*,\s*([\d.]+)\s*,\s*([\d.]+)(?:\s*,\s*([\d.]+))?\s*\)/i);
+      if (!m) return null;
+      return {
+        r: Number(m[1]),
+        g: Number(m[2]),
+        b: Number(m[3]),
+        a: m[4] === undefined ? 1 : Number(m[4])
+      };
+    }
+
+    function composite(fg, bg) {
+      const a = fg.a;
+      return {
+        r: fg.r * a + bg.r * (1 - a),
+        g: fg.g * a + bg.g * (1 - a),
+        b: fg.b * a + bg.b * (1 - a),
+        a: 1
+      };
+    }
+
+    function resolveOpaqueBgs(el) {
+      const layers = [];
+      let gradientStops = null;
+      let cur = el;
+      while (cur && cur.nodeType === 1) {
+        const st = getComputedStyle(cur);
+        if (!gradientStops && st.backgroundImage && st.backgroundImage.includes("gradient(")) {
+          const matches = [...st.backgroundImage.matchAll(/rgba?\(\s*[\d.]+\s*,\s*[\d.]+\s*,\s*[\d.]+(?:\s*,\s*[\d.]+)?\s*\)/gi)];
+          const parsed = matches.map((m) => parseRgba(m[0])).filter((c) => c && c.a >= 0.999);
+          if (parsed.length > 0) {
+            gradientStops = parsed;
+            break;
+          }
+        }
+        const bg = parseRgba(st.backgroundColor);
+        if (bg && bg.a > 0) {
+          layers.push(bg);
+          if (bg.a >= 0.999) break;
+        }
+        cur = cur.parentElement;
+      }
+      const bases = gradientStops || [theme === "dark" ? { r: 15, g: 23, b: 42, a: 1 } : { r: 248, g: 250, b: 252, a: 1 }];
+      return bases.map((b) => {
+        let out = b;
+        for (let i = layers.length - 1; i >= 0; i--) {
+          out = composite(layers[i], out);
+        }
+        return out;
+      });
+    }
+
+    function relLum(c) {
+      const ch = (v) => {
+        const s = v / 255;
+        return s <= 0.04045 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+      };
+      return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
+    }
+
+    function contrast(a, b) {
+      const la = relLum(a);
+      const lb = relLum(b);
+      return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
+    }
+
+    function isVisible(el) {
+      const st = getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    }
+
+    const textSelectors = [
+      "h1", "h2", "h3", "label", "p", "code",
+      ".brand-pill", ".login-error", ".hint-role",
+      ".nav-brand-title", ".nav-brand-tag", ".user-chip", ".nav-btn",
+      ".theme-toggle-btn", ".primary-btn", ".add-to-cart-btn",
+      ".category-badge", ".sku-code", ".product-title", ".product-desc", ".product-price",
+      ".cart-item-title", ".cart-item-unit", ".cart-item-qty", ".cart-total-label", ".cart-total-value",
+      ".qty-btn", ".remove-btn", ".danger-outline-btn",
+      ".detail-label", ".detail-value", ".status-badge",
+      ".order-row-id", ".order-row-meta", ".order-row-status", ".order-row-total"
+    ];
+
+    const textFailures = [];
+    const darkSapphireTextViolations = [];
+    const seenText = new Set();
+    for (const sel of textSelectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (seenText.has(el) || !isVisible(el)) continue;
+        seenText.add(el);
+        const text = (el.textContent || "").trim();
+        if (!text) continue;
+        const st = getComputedStyle(el);
+        const fgRaw = parseRgba(st.color);
+        if (!fgRaw) continue;
+        const bgs = resolveOpaqueBgs(el);
+        for (const bg of bgs) {
+          const fg = fgRaw.a < 1 ? composite(fgRaw, bg) : fgRaw;
+          const ratio = contrast(fg, bg);
+          if (ratio < 4.5) {
+            textFailures.push({
+              selector: sel,
+              id: el.id || el.className,
+              text: text.slice(0, 40),
+              fg: st.color,
+              bg: `rgb(${Math.round(bg.r)}, ${Math.round(bg.g)}, ${Math.round(bg.b)})`,
+              ratio: Number(ratio.toFixed(2))
+            });
+          }
+          if (
+            theme === "dark" &&
+            Math.round(fg.r) === 0 &&
+            Math.round(fg.g) === 85 &&
+            Math.round(fg.b) === 150
+          ) {
+            darkSapphireTextViolations.push({ selector: sel, id: el.id || el.className, text: text.slice(0, 40) });
+          }
+        }
+      }
+    }
+
+    const borderSelectors = [
+      "input", "select", ".theme-toggle-btn", ".nav-btn", ".primary-btn",
+      ".add-to-cart-btn", ".qty-btn", ".remove-btn", ".danger-outline-btn"
+    ];
+    const borderFailures = [];
+    const seenBorder = new Set();
+    for (const sel of borderSelectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (seenBorder.has(el) || !isVisible(el)) continue;
+        seenBorder.add(el);
+        const st = getComputedStyle(el);
+        const borderW = parseFloat(st.borderTopWidth);
+        if (!(borderW > 0)) {
+          borderFailures.push({ selector: sel, id: el.id || el.className, reason: "borderWidth=0" });
+          continue;
+        }
+        const bRaw = parseRgba(st.borderTopColor);
+        if (!bRaw) continue;
+        const parentBgs = resolveOpaqueBgs(el.parentElement || document.body);
+        for (const parentBg of parentBgs) {
+          const bCol = bRaw.a < 1 ? composite(bRaw, parentBg) : bRaw;
+          const ratio = contrast(bCol, parentBg);
+          if (ratio < 3.0) {
+            borderFailures.push({
+              selector: sel,
+              id: el.id || el.className,
+              border: st.borderTopColor,
+              parentBg: `rgb(${Math.round(parentBg.r)}, ${Math.round(parentBg.g)}, ${Math.round(parentBg.b)})`,
+              ratio: Number(ratio.toFixed(2))
+            });
+          }
+        }
+      }
+    }
+
+    const primaryBtnChecks = [];
+    for (const btn of document.querySelectorAll(".primary-btn, .add-to-cart-btn")) {
+      if (!isVisible(btn)) continue;
+      const st = getComputedStyle(btn);
+      primaryBtnChecks.push({
+        id: btn.id || btn.className,
+        bg: st.backgroundColor,
+        color: st.color
+      });
+    }
+
+    return {
+      textCount: seenText.size,
+      borderCount: seenBorder.size,
+      textFailures,
+      darkSapphireTextViolations,
+      borderFailures,
+      primaryBtnChecks
+    };
+  }, expectedTheme);
+
+  assert.ok(report.textCount > 0, `${screenLabel} (${expectedTheme}): expected visible audited text elements`);
+  assert.ok(report.borderCount > 0, `${screenLabel} (${expectedTheme}): expected visible audited interactive controls`);
+  assert.deepStrictEqual(
+    report.textFailures,
+    [],
+    `${screenLabel} (${expectedTheme}): WCAG 2.2 AA text contrast (< 4.5:1) failures: ${JSON.stringify(report.textFailures)}`
+  );
+  assert.deepStrictEqual(
+    report.darkSapphireTextViolations,
+    [],
+    `${screenLabel} (${expectedTheme}): forbidden raw #005596 text on dark surface: ${JSON.stringify(report.darkSapphireTextViolations)}`
+  );
+  assert.deepStrictEqual(
+    report.borderFailures,
+    [],
+    `${screenLabel} (${expectedTheme}): WCAG 2.2 SC 1.4.11 UI border contrast (< 3.0:1) failures: ${JSON.stringify(report.borderFailures)}`
+  );
+  for (const btn of report.primaryBtnChecks) {
+    assert.strictEqual(btn.bg, "rgb(0, 85, 150)", `${screenLabel} (${expectedTheme}): primary CTA ${btn.id} fill must be #005596`);
+    assert.strictEqual(btn.color, "rgb(255, 255, 255)", `${screenLabel} (${expectedTheme}): primary CTA ${btn.id} text must be #FFFFFF`);
+  }
+}
+
+async function assertLockupVisibility(page, expectedTheme, scopeSelector, label) {
+  const state = await page.evaluate((scope) => {
+    const root = document.querySelector(scope);
+    const lightImg = root.querySelector(".brand-lockup-light");
+    const darkImg = root.querySelector(".brand-lockup-dark");
+    const lSt = getComputedStyle(lightImg);
+    const dSt = getComputedStyle(darkImg);
+    return {
+      lightSrc: lightImg.getAttribute("src"),
+      darkSrc: darkImg.getAttribute("src"),
+      lightVisible: lSt.display !== "none" && lightImg.getBoundingClientRect().width > 0 && lightImg.naturalWidth > 0,
+      darkVisible: dSt.display !== "none" && darkImg.getBoundingClientRect().width > 0 && darkImg.naturalWidth > 0
+    };
+  }, scopeSelector);
+
+  assert.strictEqual(state.lightSrc, "/automatest-lockup-light.svg", `${label}: light lockup src mismatch`);
+  assert.strictEqual(state.darkSrc, "/automatest-lockup-dark.svg", `${label}: dark lockup src mismatch`);
+  if (expectedTheme === "dark") {
+    assert.ok(state.darkVisible && !state.lightVisible, `${label}: dark theme must show dark lockup only (${JSON.stringify(state)})`);
+  } else {
+    assert.ok(state.lightVisible && !state.darkVisible, `${label}: light theme must show light lockup only (${JSON.stringify(state)})`);
+  }
+}
+
+async function runThemeToggleAndContrastSuite(browser, baseUrl) {
+  // Start with OS preference = light, toggle -> dark, reload -> verify zero-FOWT persistence,
+  // audit every screen in Dark, then toggle -> light in authenticated shell, reload, audit every screen in Light.
+  const context = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    colorScheme: "light"
+  });
+
+  // Track theme attribute timeline from parser start to prove zero flash-of-wrong-theme before <body> parses.
+  await context.addInitScript(() => {
+    window.__themeHistory = [];
+    window.__themeAtBodyParse = null;
+    const record = () => {
+      const root = document.documentElement;
+      const val = root ? root.getAttribute("data-theme") : null;
+      if (val && window.__themeHistory[window.__themeHistory.length - 1] !== val) {
+        window.__themeHistory.push(val);
+      }
+      if (document.body && window.__themeAtBodyParse === null) {
+        window.__themeAtBodyParse = val;
+      }
+    };
+    const obs = new MutationObserver(record);
+    obs.observe(document, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["data-theme"]
+    });
+    record();
+  });
+
+  const page = await context.newPage();
+  const collector = attachErrorCollectors(page);
+
+  try {
+    await page.goto(baseUrl, { waitUntil: "networkidle" });
+
+    // Initial state matches OS light + WCAG 2.2 SC 2.5.3 consistent toggle button name & aria-pressed
+    assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.theme), "light");
+    assert.strictEqual(await page.getAttribute("#theme-toggle-login", "aria-pressed"), "false");
+    assert.strictEqual(await page.getAttribute("#theme-toggle-login", "aria-label"), null);
+    assert.strictEqual((await page.textContent("#theme-toggle-login")).trim(), "Dark Mode");
+    assert.strictEqual(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(248, 250, 252)");
+    assert.strictEqual(await page.evaluate(() => getComputedStyle(document.querySelector(".login-card")).backgroundColor), "rgb(255, 255, 255)");
+    await assertLockupVisibility(page, "light", "#login-view", "login initial light");
+    await page.click("#login-btn");
+    await page.waitForSelector("#login-error:not(.hidden)");
+    await auditComputedWcagContrast(page, "light", "login-screen");
+
+    // Toggle Light -> Dark on login screen
+    await page.click("#theme-toggle-login");
+    assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.theme), "dark");
+    assert.strictEqual(await page.getAttribute("#theme-toggle-login", "aria-pressed"), "true");
+    assert.strictEqual((await page.textContent("#theme-toggle-login")).trim(), "Dark Mode");
+    assert.strictEqual(await page.evaluate(() => localStorage.getItem("automatest_theme")), "dark");
+    assert.strictEqual(await page.evaluate(() => getComputedStyle(document.body).backgroundColor), "rgb(15, 23, 42)");
+    assert.strictEqual(await page.evaluate(() => getComputedStyle(document.querySelector(".login-card")).backgroundColor), "rgb(22, 32, 51)");
+    assert.strictEqual(await page.evaluate(() => getComputedStyle(document.getElementById("username")).borderTopColor), "rgb(100, 116, 139)");
+    await assertLockupVisibility(page, "dark", "#login-view", "login toggled dark");
+
+    // Reload page under OS colorScheme: light — must persist dark with ZERO flash of light theme
+    await page.reload({ waitUntil: "networkidle" });
+    const darkReload = await page.evaluate(() => ({
+      theme: document.documentElement.dataset.theme,
+      stored: localStorage.getItem("automatest_theme"),
+      themeAtBodyParse: window.__themeAtBodyParse,
+      history: window.__themeHistory,
+      bodyBg: getComputedStyle(document.body).backgroundColor,
+      cardBg: getComputedStyle(document.querySelector(".login-card")).backgroundColor
+    }));
+    assert.strictEqual(darkReload.theme, "dark", "Dark theme must persist across reload");
+    assert.strictEqual(darkReload.stored, "dark");
+    assert.strictEqual(darkReload.themeAtBodyParse, "dark", "Dark theme must be active before <body> parses (zero FOWT)");
+    assert.deepStrictEqual(darkReload.history, ["dark"], `Zero-FOWT violated on dark reload: ${JSON.stringify(darkReload.history)}`);
+    assert.strictEqual(darkReload.bodyBg, "rgb(15, 23, 42)");
+    assert.strictEqual(darkReload.cardBg, "rgb(22, 32, 51)");
+    await assertLockupVisibility(page, "dark", "#login-view", "login persisted dark");
+
+    await page.click("#login-btn");
+    await page.waitForSelector("#login-error:not(.hidden)");
+    await auditComputedWcagContrast(page, "dark", "login-screen");
+
+    // Login & audit ALL authenticated screens in Stealth Obsidian Dark
+    await loginAs(page, DEMO_STUDENT_EMAIL, DEMO_STUDENT_PASS);
+    await assertLockupVisibility(page, "dark", ".top-navbar", "navbar persisted dark");
+    await auditComputedWcagContrast(page, "dark", "catalog-screen");
+
+    await page.click("#add-mechanical-keyboard");
+    await page.click("#nav-cart");
+    await page.waitForSelector("#cart-section:not(.hidden)");
+    await auditComputedWcagContrast(page, "dark", "cart-screen");
+
+    await page.click("#place-order-btn");
+    await page.waitForSelector("#order-confirmation:not(.hidden)");
+    await auditComputedWcagContrast(page, "dark", "confirmation-screen");
+
+    await page.click("#view-orders-btn");
+    await page.waitForSelector("#orders-section:not(.hidden)");
+    await auditComputedWcagContrast(page, "dark", "orders-screen");
+
+    // Toggle Dark -> Light in authenticated navbar, reload, verify zero-FOWT persistence + Light audit
+    await page.click("#theme-toggle-nav");
+    assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.theme), "light");
+    assert.strictEqual(await page.evaluate(() => localStorage.getItem("automatest_theme")), "light");
+    await assertLockupVisibility(page, "light", ".top-navbar", "navbar toggled light");
+
+    await page.reload({ waitUntil: "networkidle" });
+    const lightReload = await page.evaluate(() => ({
+      theme: document.documentElement.dataset.theme,
+      stored: localStorage.getItem("automatest_theme"),
+      themeAtBodyParse: window.__themeAtBodyParse,
+      history: window.__themeHistory,
+      bodyBg: getComputedStyle(document.body).backgroundColor
+    }));
+    assert.strictEqual(lightReload.theme, "light", "Light theme must persist across reload");
+    assert.strictEqual(lightReload.stored, "light");
+    assert.strictEqual(lightReload.themeAtBodyParse, "light", "Light theme must be active before <body> parses (zero FOWT)");
+    assert.deepStrictEqual(lightReload.history, ["light"], `Zero-FOWT violated on light reload: ${JSON.stringify(lightReload.history)}`);
+    assert.strictEqual(lightReload.bodyBg, "rgb(248, 250, 252)");
+    await assertLockupVisibility(page, "light", ".top-navbar", "navbar persisted light");
+
+    await auditComputedWcagContrast(page, "light", "catalog-screen");
+    await page.click("#add-wireless-mouse");
+    await page.click("#nav-cart");
+    await page.waitForSelector("#cart-section:not(.hidden)");
+    await auditComputedWcagContrast(page, "light", "cart-screen");
+    await page.click("#place-order-btn");
+    await page.waitForSelector("#order-confirmation:not(.hidden)");
+    await auditComputedWcagContrast(page, "light", "confirmation-screen");
+    await page.click("#view-orders-btn");
+    await page.waitForSelector("#orders-section:not(.hidden)");
+    await auditComputedWcagContrast(page, "light", "orders-screen");
+
+    collector.assertClean("Theme Toggle & WCAG 2.2 Contrast Suite (OS light)");
+  } finally {
+    await context.close();
+  }
+
+  // Second context: OS prefers-color-scheme: dark -> toggle Light -> reload -> verify zero-FOWT & full Light contrast
+  const osDarkCtx = await browser.newContext({
+    viewport: { width: 1440, height: 900 },
+    colorScheme: "dark"
+  });
+  await osDarkCtx.addInitScript(() => {
+    window.__themeHistory = [];
+    window.__themeAtBodyParse = null;
+    const record = () => {
+      const root = document.documentElement;
+      const val = root ? root.getAttribute("data-theme") : null;
+      if (val && window.__themeHistory[window.__themeHistory.length - 1] !== val) {
+        window.__themeHistory.push(val);
+      }
+      if (document.body && window.__themeAtBodyParse === null) {
+        window.__themeAtBodyParse = val;
+      }
+    };
+    const obs = new MutationObserver(record);
+    obs.observe(document, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["data-theme"]
+    });
+    record();
+  });
+  const osDarkPage = await osDarkCtx.newPage();
+  const osDarkCollector = attachErrorCollectors(osDarkPage);
+  try {
+    await osDarkPage.goto(baseUrl, { waitUntil: "networkidle" });
+    assert.strictEqual(await osDarkPage.evaluate(() => document.documentElement.dataset.theme), "dark");
+    assert.strictEqual(await osDarkPage.getAttribute("#theme-toggle-login", "aria-pressed"), "true");
+    await assertLockupVisibility(osDarkPage, "dark", "#login-view", "OS-dark initial dark");
+
+    // Toggle Dark -> Light under OS dark, reload, prove zero-FOWT & full Light contrast parity
+    await osDarkPage.click("#theme-toggle-login");
+    assert.strictEqual(await osDarkPage.evaluate(() => document.documentElement.dataset.theme), "light");
+    assert.strictEqual(await osDarkPage.getAttribute("#theme-toggle-login", "aria-pressed"), "false");
+    await assertLockupVisibility(osDarkPage, "light", "#login-view", "OS-dark toggled light");
+
+    await osDarkPage.reload({ waitUntil: "networkidle" });
+    const osDarkReload = await osDarkPage.evaluate(() => ({
+      theme: document.documentElement.dataset.theme,
+      stored: localStorage.getItem("automatest_theme"),
+      themeAtBodyParse: window.__themeAtBodyParse,
+      history: window.__themeHistory,
+      bodyBg: getComputedStyle(document.body).backgroundColor,
+      cardBg: getComputedStyle(document.querySelector(".login-card")).backgroundColor
+    }));
+    assert.strictEqual(osDarkReload.theme, "light", "Light theme must persist across reload under OS dark");
+    assert.strictEqual(osDarkReload.stored, "light");
+    assert.strictEqual(osDarkReload.themeAtBodyParse, "light", "Light theme must be active before <body> parses under OS dark");
+    assert.deepStrictEqual(osDarkReload.history, ["light"], `Zero-FOWT violated on light reload under OS dark: ${JSON.stringify(osDarkReload.history)}`);
+    assert.strictEqual(osDarkReload.bodyBg, "rgb(248, 250, 252)");
+    assert.strictEqual(osDarkReload.cardBg, "rgb(255, 255, 255)");
+    await assertLockupVisibility(osDarkPage, "light", "#login-view", "OS-dark persisted light");
+    await osDarkPage.click("#login-btn");
+    await osDarkPage.waitForSelector("#login-error:not(.hidden)");
+    await auditComputedWcagContrast(osDarkPage, "light", "os-dark-login-light-override");
+
+    await loginAs(osDarkPage, DEMO_STUDENT_EMAIL, DEMO_STUDENT_PASS);
+    await assertLockupVisibility(osDarkPage, "light", ".top-navbar", "OS-dark navbar persisted light");
+    await auditComputedWcagContrast(osDarkPage, "light", "os-dark-catalog-light-override");
+
+    osDarkCollector.assertClean("Theme Toggle & WCAG 2.2 Contrast Suite (OS dark -> Light override)");
+  } finally {
+    await osDarkCtx.close();
+  }
+
+  console.log("PASS [Suite 5 / #21]: Persistent Light/Dark Theme Toggle, Zero-FOWT Reload (OS Light & OS Dark), Lockup Swap & WCAG 2.2 AA/SC 1.4.11 Contrast Gate");
+}
+
 async function main() {
   const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined;
+  const externalBaseUrl = (process.env.SHOP_BASE_URL || "").trim().replace(/\/+$/, "");
   const browser = await chromium.launch({ headless: true, executablePath });
   let defaultServer = null;
 
   try {
-    defaultServer = await startServer();
-    await runCaliberUxSuite(browser, defaultServer.baseUrl);
-    await runFullJourneySuite(browser, defaultServer.baseUrl);
-    await runBenchmarkDeterminismSuite(browser, defaultServer.baseUrl);
-    console.log("ALL PLAYWRIGHT E2E SUITES PASSED (0 console/page/network errors).");
+    const baseUrl = externalBaseUrl || (defaultServer = await startServer()).baseUrl;
+    await runSecurityHeadersSuite(baseUrl);
+    await runCaliberUxSuite(browser, baseUrl);
+    await runThemeToggleAndContrastSuite(browser, baseUrl);
+    await runFullJourneySuite(browser, baseUrl);
+    if (!externalBaseUrl) {
+      await runBenchmarkDeterminismSuite(browser, baseUrl);
+    }
+    console.log(
+      externalBaseUrl
+        ? `ALL CONTAINERIZED PLAYWRIGHT E2E SUITES PASSED against ${externalBaseUrl} (0 console/page/network errors).`
+        : "ALL PLAYWRIGHT E2E SUITES PASSED (0 console/page/network errors)."
+    );
   } finally {
     if (defaultServer) {
       await defaultServer.stop();

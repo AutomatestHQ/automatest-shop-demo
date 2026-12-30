@@ -219,7 +219,7 @@ final class BenchmarkRuntimeScript {
         boolean needsObserverOrStyles = anyDomMutation || delayedHydration;
         if (needsObserverOrStyles) {
             if (wrapClasses || stickyShift) {
-                js.append("function addStyle(css){var el=document.createElement(\"style\");el.textContent=css;if(document.head){document.head.appendChild(el);}}\n");
+                js.append("function addStyle(css){if(typeof CSSStyleSheet===\"function\"&&\"adoptedStyleSheets\"in document){try{var sh=new CSSStyleSheet();sh.replaceSync(css);document.adoptedStyleSheets=document.adoptedStyleSheets.concat([sh]);return;}catch(_es){}}var el=document.createElement(\"style\");el.textContent=css;if(document.head){document.head.appendChild(el);}}\n");
             }
             if (wrapClasses) {
                 js.append("addStyle(\".layout-frame{display:block;width:100%;min-width:0;}.layout-frame>.login-card{margin:0 auto;}.layout-frame>.product-card{height:100%;}.basket-line{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:16px;padding:14px 16px;border-radius:var(--radius-md);background:var(--bg-page);border:1px solid var(--slate-200);}.history-entry{background:var(--surface);border:1px solid var(--slate-200);border-radius:var(--radius-md);padding:16px 20px;display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:16px;box-shadow:var(--shadow-card);}\");\n");

@@ -81,6 +81,13 @@ Any other email/password combination keeps `#login-view` visible and displays:
 | `automatest_user` | Active session `{"email","name"}` | Removed on `#logout-btn` click |
 | `automatest_cart` | Cart line items `[{"slug","title","price","qty"}]` | Cleared when `#place-order-btn` confirms an order |
 | `automatest_orders` | Confirmed orders `[{"orderId","status","total",...}]` | Persists across reloads and logouts until `#clear-orders-btn` is clicked |
+| `automatest_theme` | Optional UI theme override (`"light"` or `"dark"`) | Persists across reloads without flash-of-wrong-theme; defaults to OS `prefers-color-scheme` |
+
+### Security & Container Hardening
+
+- **Strict HTTP Security Headers:** Every response from `ShopDemoServer` enforces `Content-Security-Policy` (`default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`), `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, and `Permissions-Policy`.
+- **Hardened Non-Root Container:** Multi-stage `Dockerfile` uses SHA-256 digest-pinned Eclipse Temurin 25 Alpine base images, runs as unprivileged UID/GID `10001:10001` with a read-only JAR (`0440`) and `-XX:-UsePerfData`, supports `--read-only --cap-drop=ALL --security-opt=no-new-privileges:true`, and ships an active `/health` `HEALTHCHECK`.
+- **Automated Dependency Gate:** CI generates a full-scope Maven CycloneDX SBOM (`mvn -B -ntp -Psbom verify`) and scans both Maven and E2E Node lockfiles with Trivy for `HIGH`/`CRITICAL` vulnerabilities.
 
 ### Health Check
 
