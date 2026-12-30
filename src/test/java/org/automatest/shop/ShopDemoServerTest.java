@@ -105,6 +105,7 @@ class ShopDemoServerTest {
         assertArrayEquals(loadClasspathBytes("/static/index.html"), getBytes("/"));
         assertEquals(V1_APP_JS_SHA256, BenchmarkConfig.sha256Hex(getBytes("/app.js")));
         assertArrayEquals(loadClasspathBytes("/static/theme.js"), getBytes("/theme.js"));
+        assertArrayEquals(loadClasspathBytes("/static/lab.js"), getBytes("/lab.js"));
         assertArrayEquals(loadClasspathBytes("/static/styles.css"), getBytes("/styles.css"));
 
         byte[] expectedFavicon = loadClasspathBytes("/static/favicon.svg");
@@ -208,8 +209,17 @@ class ShopDemoServerTest {
         assertTrue(html.contains("<link rel=\"stylesheet\" href=\"/fonts/caliber-duo.css\">"));
         assertTrue(html.contains("<link rel=\"stylesheet\" href=\"/styles.css\">"));
         assertTrue(html.contains("<script src=\"/app.js\"></script>"));
+        assertTrue(html.contains("<script src=\"/lab.js\"></script>"));
+        assertTrue(html.contains("<picture class=\"brand-lockup\" data-dual-lockup=\"true\" data-geometry=\"caliber-v1\">"));
+        assertTrue(html.contains("<picture class=\"nav-lockup-wrap\" data-dual-lockup=\"true\" data-geometry=\"caliber-v1\">"));
         assertTrue(html.contains("/automatest-lockup-light.svg"));
         assertTrue(html.contains("/automatest-lockup-dark.svg"));
+        assertTrue(html.contains("data-testid=\"shop-live-status\""));
+        assertTrue(html.contains("data-testid=\"lab-banner\""));
+        assertTrue(html.contains("data-testid=\"lab-warn-dot\""));
+        assertTrue(html.contains("data-testid=\"lab-mode-label\""));
+        assertTrue(html.contains("data-testid=\"lab-live-status\""));
+        assertTrue(html.contains("data-testid=\"lab-reset-btn\""));
         assertFalse(html.contains("data:image/svg+xml"));
         for (String marker : List.of(
                 "data-testid=\"login-view\"",
@@ -271,6 +281,11 @@ class ShopDemoServerTest {
         assertTrue(cssResp.body().contains(".order-row-total"));
         assertTrue(cssResp.body().contains("prefers-reduced-motion: reduce"));
         assertTrue(cssResp.body().contains("caliber-confirm-pulse"));
+        assertTrue(cssResp.body().contains("caliber-optical-icon-swap"));
+        assertTrue(cssResp.body().contains("--caliber-dur-confirm-pulse: 220ms;"));
+        assertTrue(cssResp.body().contains("--caliber-dur-optical-swap: 180ms;"));
+        assertTrue(cssResp.body().contains("--caliber-active-press-scale: 0.97;"));
+        assertTrue(cssResp.body().contains("#F59E0B"));
         assertTrue(cssResp.body().contains("tabular-nums slashed-zero"));
         assertTrue(cssResp.body().contains("100svh"));
         assertTrue(cssResp.body().contains("#64748B"));
@@ -332,6 +347,7 @@ class ShopDemoServerTest {
                 "/styles.css",
                 "/app.js",
                 "/theme.js",
+                "/lab.js",
                 "/health",
                 "/healthz",
                 "/favicon.svg",
@@ -385,6 +401,16 @@ class ShopDemoServerTest {
                 themeJs.headers().firstValue("Content-Type").orElse(""));
         assertNoOracleLeak(themeJs.body(), false);
         assertNoOracleLeak(themeJs.headers().map().toString(), false);
+
+        HttpResponse<String> labJs = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/lab.js")).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(200, labJs.statusCode());
+        assertEquals("application/javascript; charset=utf-8",
+                labJs.headers().firstValue("Content-Type").orElse(""));
+        assertNoOracleLeak(labJs.body(), false);
+        assertNoOracleLeak(labJs.headers().map().toString(), false);
     }
 
     private static void assertSecurityHeaders(HttpResponse<?> resp, String label) {
@@ -844,6 +870,130 @@ class ShopDemoServerTest {
         assertThrows(IllegalArgumentException.class, () -> ShopDemoServer.extractQueryParam("seq=%ZZ", "seq"));
         assertEquals(null, BenchmarkConfig.parseQuery("utm=%ZZ"));
         assertEquals(null, ShopDemoServer.extractQueryParam("utm=%ZZ", "preset"));
+    }
+
+    @Test
+    void waitLabQueryValidationAndRetryOnceHttp429Contract() throws Exception {
+        // Valid opt-in ?lab= presets return unmodified 200 HTML with full security headers
+        for (String valid : List.of("latency", "stale-dom", "retry-once", "off", "none", "reset", "LATENCY")) {
+            HttpResponse<String> resp = client.send(
+                    HttpRequest.newBuilder(URI.create(baseUrl + "/?lab=" + valid)).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(200, resp.statusCode(), "Expected 200 for ?lab=" + valid);
+            assertSecurityHeaders(resp, "GET /?lab=" + valid);
+            assertNoOracleLeak(resp.body(), true);
+        }
+
+        // Invalid, blank, duplicate, or control-char ?lab= values fail closed with 400
+        for (String badQuery : List.of(
+                "lab=invalid",
+                "lab=",
+                "lab=latency&lab=stale-dom",
+                "lab=bad%0Aline"
+        )) {
+            HttpResponse<String> resp = client.send(
+                    HttpRequest.newBuilder(URI.create(baseUrl + "/?" + badQuery)).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(400, resp.statusCode(), "Expected 400 for ?" + badQuery);
+            assertFalse(resp.body().contains("\n"), "Error JSON must escape control chars: " + resp.body());
+            assertSecurityHeaders(resp, "GET /?" + badQuery);
+        }
+        assertThrows(IllegalArgumentException.class, () -> ShopDemoServer.validateLabQueryParam("lab=%ZZ"));
+
+        // Locked benchmark server rejects ?lab= override with 409
+        ShopDemoServer locked = new ShopDemoServer(0, new BenchmarkConfig(
+                MutationProfile.D1, NegativeOracle.NONE, 42L, false
+        ));
+        locked.start();
+        try {
+            HttpResponse<String> conflict = client.send(
+                    HttpRequest.newBuilder(URI.create("http://127.0.0.1:" + locked.getPort() + "/?lab=latency"))
+                            .GET().build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(409, conflict.statusCode());
+            assertSecurityHeaders(conflict, "locked GET /?lab=latency");
+        } finally {
+            locked.stop(0);
+        }
+
+        // Non-POST requests to /__lab/retry-once and /__lab/reset fail closed with 405
+        for (String labEp : List.of("/__lab/retry-once?session=s1", "/__lab/reset")) {
+            HttpResponse<String> getResp = client.send(
+                    HttpRequest.newBuilder(URI.create(baseUrl + labEp)).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(405, getResp.statusCode(), "Expected 405 for GET " + labEp);
+            assertSecurityHeaders(getResp, "GET " + labEp);
+        }
+
+        // Missing, invalid, or duplicate session parameter fails closed with 400
+        String tooLongSession = "a".repeat(65);
+        for (String badEp : List.of(
+                "/__lab/retry-once",
+                "/__lab/retry-once?session=",
+                "/__lab/retry-once?session=bad/path",
+                "/__lab/retry-once?session=" + tooLongSession,
+                "/__lab/retry-once?session=a&session=b"
+        )) {
+            HttpResponse<String> badResp = client.send(
+                    HttpRequest.newBuilder(URI.create(baseUrl + badEp))
+                            .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertEquals(400, badResp.statusCode(), "Expected 400 for POST " + badEp);
+            assertSecurityHeaders(badResp, "POST " + badEp);
+        }
+
+        // Deterministic HTTP 429 -> 200 -> 429 lifecycle for retry-once
+        HttpResponse<String> first = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=junit-session-1"))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(429, first.statusCode());
+        assertEquals("1", first.headers().firstValue("Retry-After").orElse(""));
+        assertTrue(first.body().contains("\"status\":429"));
+        assertTrue(first.body().contains("\"attempt\":1"));
+        assertSecurityHeaders(first, "POST /__lab/retry-once #1");
+        assertNoOracleLeak(first.body(), false);
+
+        HttpResponse<String> second = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=junit-session-1"))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(200, second.statusCode());
+        assertTrue(second.body().contains("\"ok\":true"));
+        assertTrue(second.body().contains("\"attempt\":2"));
+        assertSecurityHeaders(second, "POST /__lab/retry-once #2");
+
+        // Fresh order cycle starts cleanly at 429 again and POST /__lab/reset clears pending state
+        HttpResponse<String> third = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=junit-session-1"))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(429, third.statusCode());
+
+        HttpResponse<String> reset = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/reset"))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(200, reset.statusCode());
+        assertTrue(reset.body().contains("\"reset\":true"));
+        assertSecurityHeaders(reset, "POST /__lab/reset");
+
+        // After reset, same session gets 429 again (not 200)
+        HttpResponse<String> afterReset = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=junit-session-1"))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(429, afterReset.statusCode());
     }
 
     private static byte[] loadClasspathBytes(String path) throws Exception {

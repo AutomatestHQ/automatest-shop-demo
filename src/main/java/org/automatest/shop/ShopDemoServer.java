@@ -12,8 +12,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Properties;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.regex.Pattern;
 
 /**
  * Zero-dependency HTTP server hosting the Automatest localStorage-only shopping demo app.
@@ -38,6 +41,13 @@ public final class ShopDemoServer {
     static final String RESET_PATH = "/__benchmark/reset";
     static final String PROBE_PATH = "/__benchmark/probe";
     static final String SEED_STATE_PATH = "/__benchmark/seed-state";
+    static final String LAB_RETRY_ONCE_PATH = "/__lab/retry-once";
+    static final String LAB_RESET_PATH = "/__lab/reset";
+
+    private static final Set<String> ALLOWED_LAB_MODES =
+            Set.of("latency", "stale-dom", "retry-once", "off", "none", "reset");
+    private static final Pattern LAB_SESSION_PATTERN = Pattern.compile("^[A-Za-z0-9_-]{1,64}$");
+    private static final int MAX_LAB_RETRY_SESSIONS = 512;
 
     private static final String RUNTIME_SCRIPT_TAG =
             "  <script src=\"" + RUNTIME_SCRIPT_PATH + "\"></script>\n";
@@ -49,6 +59,7 @@ public final class ShopDemoServer {
     private final byte[] stylesCssBytes;
     private final byte[] appJsBytes;
     private final byte[] themeJsBytes;
+    private final byte[] labJsBytes;
     private final byte[] faviconSvgBytes;
     private final byte[] caliberDuoCssBytes;
     private final byte[] caliberDisplayBoldBytes;
@@ -60,6 +71,7 @@ public final class ShopDemoServer {
     private final byte[] runtimeJsBytes;
     private final AtomicLong probeSequence = new AtomicLong(0);
     private final AtomicLong stateEpoch = new AtomicLong(0);
+    private final ConcurrentHashMap<String, Integer> labRetryAttempts = new ConcurrentHashMap<>();
 
     public ShopDemoServer(int port) throws IOException {
         this(port, BenchmarkConfig.disabled());
@@ -72,6 +84,7 @@ public final class ShopDemoServer {
         this.stylesCssBytes = loadClasspathAsset("/static/styles.css");
         this.appJsBytes = loadClasspathAsset("/static/app.js");
         this.themeJsBytes = loadClasspathAsset("/static/theme.js");
+        this.labJsBytes = loadClasspathAsset("/static/lab.js");
         this.faviconSvgBytes = loadClasspathAsset("/static/favicon.svg");
         this.caliberDuoCssBytes = loadClasspathAsset("/static/fonts/caliber-duo.css");
         this.caliberDisplayBoldBytes = loadClasspathAsset("/static/fonts/CaliberDisplay-Bold.woff2");
@@ -184,10 +197,31 @@ public final class ShopDemoServer {
                     return;
                 }
                 probeSequence.set(0);
+                labRetryAttempts.clear();
                 long epoch = stateEpoch.incrementAndGet();
                 String payload = "{\"reset\":true,\"stateEpoch\":" + epoch + ",\"seq\":0}";
                 sendBytes(exchange, 200, "application/json; charset=utf-8",
                         payload.getBytes(StandardCharsets.UTF_8), method);
+                return;
+            }
+
+            if (LAB_RESET_PATH.equals(path)) {
+                if (!"POST".equalsIgnoreCase(method)) {
+                    sendMethodNotAllowed(exchange, method);
+                    return;
+                }
+                labRetryAttempts.clear();
+                sendBytes(exchange, 200, "application/json; charset=utf-8",
+                        "{\"reset\":true}".getBytes(StandardCharsets.UTF_8), method);
+                return;
+            }
+
+            if (LAB_RETRY_ONCE_PATH.equals(path)) {
+                if (!"POST".equalsIgnoreCase(method)) {
+                    sendMethodNotAllowed(exchange, method);
+                    return;
+                }
+                handleLabRetryOnce(exchange, method, exchange.getRequestURI().getRawQuery());
                 return;
             }
 
@@ -238,6 +272,13 @@ public final class ShopDemoServer {
                         200,
                         "application/javascript; charset=utf-8",
                         themeJsBytes,
+                        method
+                );
+                case "/lab.js" -> sendBytes(
+                        exchange,
+                        200,
+                        "application/javascript; charset=utf-8",
+                        labJsBytes,
                         method
                 );
                 case RUNTIME_SCRIPT_PATH -> handleRuntimeScript(exchange, method, rawQuery);
@@ -305,6 +346,17 @@ public final class ShopDemoServer {
     }
 
     private void handleIndexHtml(HttpExchange exchange, String method, String rawQuery) throws IOException {
+        String labMode;
+        try {
+            labMode = validateLabQueryParam(rawQuery);
+        } catch (IllegalArgumentException ex) {
+            sendBadRequest(exchange, method, ex.getMessage());
+            return;
+        }
+        if (labMode != null && serverConfig.isActive()) {
+            sendConflict(exchange, method, "Server benchmark profile is locked");
+            return;
+        }
         BenchmarkConfig queryConfig;
         try {
             queryConfig = BenchmarkConfig.parseQuery(rawQuery);
@@ -324,6 +376,58 @@ public final class ShopDemoServer {
                 ? injectRuntimeScript(rawIndexHtmlBytes, RUNTIME_SCRIPT_PATH + "?" + queryConfig.toCanonicalQuery())
                 : rawIndexHtmlBytes;
         sendBytes(exchange, 200, "text/html; charset=utf-8", body, method);
+    }
+
+    static String validateLabQueryParam(String rawQuery) {
+        String rawLab = extractQueryParam(rawQuery, "lab");
+        if (rawLab == null) {
+            return null;
+        }
+        String normalized = rawLab.trim().toLowerCase(Locale.ROOT);
+        if (normalized.isEmpty() || !ALLOWED_LAB_MODES.contains(normalized)) {
+            throw new IllegalArgumentException(
+                    "Invalid lab preset: " + rawLab + " (expected latency|stale-dom|retry-once|off|none|reset)");
+        }
+        return normalized;
+    }
+
+    private void handleLabRetryOnce(HttpExchange exchange, String method, String rawQuery) throws IOException {
+        String session;
+        try {
+            session = extractQueryParam(rawQuery, "session");
+        } catch (IllegalArgumentException ex) {
+            sendBadRequest(exchange, method, ex.getMessage());
+            return;
+        }
+        if (session == null || !LAB_SESSION_PATTERN.matcher(session).matches()) {
+            sendBadRequest(exchange, method,
+                    "Invalid or missing session parameter (expected 1..64 alphanumeric, '_' or '-' chars)");
+            return;
+        }
+
+        if (labRetryAttempts.size() >= MAX_LAB_RETRY_SESSIONS && !labRetryAttempts.containsKey(session)) {
+            labRetryAttempts.clear();
+        }
+        boolean[] firstAttempt = new boolean[1];
+        labRetryAttempts.compute(session, (key, existing) -> {
+            if (existing == null) {
+                firstAttempt[0] = true;
+                return 1;
+            }
+            return null;
+        });
+        if (firstAttempt[0]) {
+            exchange.getResponseHeaders().set("Retry-After", "1");
+            String body = "{\"ok\":false,\"status\":429,\"attempt\":1,\"retryAfterSeconds\":1,"
+                    + "\"message\":\"Rate limited (HTTP 429). Please retry confirming your order.\"}";
+            sendBytes(exchange, 429, "application/json; charset=utf-8",
+                    body.getBytes(StandardCharsets.UTF_8), method);
+            return;
+        }
+
+        String body = "{\"ok\":true,\"status\":200,\"attempt\":2,\"message\":\"Checkout permitted.\"}";
+        sendBytes(exchange, 200, "application/json; charset=utf-8",
+                body.getBytes(StandardCharsets.UTF_8), method);
     }
 
     private void handleRuntimeScript(HttpExchange exchange, String method, String rawQuery) throws IOException {
