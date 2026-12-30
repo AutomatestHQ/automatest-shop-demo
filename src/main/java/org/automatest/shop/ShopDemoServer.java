@@ -222,11 +222,7 @@ public final class ShopDemoServer {
                     sendConflict(exchange, method, "Server benchmark profile is locked");
                     return;
                 }
-                synchronized (labRetryAttempts) {
-                    labRetryAttempts.clear();
-                }
-                sendBytes(exchange, 200, "application/json; charset=utf-8",
-                        "{\"reset\":true}".getBytes(StandardCharsets.UTF_8), method);
+                handleLabReset(exchange, method, exchange.getRequestURI().getRawQuery());
                 return;
             }
 
@@ -413,6 +409,32 @@ public final class ShopDemoServer {
                     "Invalid lab preset: " + rawLab + " (expected latency|stale-dom|retry-once|off|none|reset)");
         }
         return normalized;
+    }
+
+    private void handleLabReset(HttpExchange exchange, String method, String rawQuery) throws IOException {
+        String session;
+        try {
+            session = extractQueryParam(rawQuery, "session");
+        } catch (IllegalArgumentException ex) {
+            sendBadRequest(exchange, method, ex.getMessage());
+            return;
+        }
+        if (session != null) {
+            if (!LAB_SESSION_PATTERN.matcher(session).matches()) {
+                sendBadRequest(exchange, method,
+                        "Invalid session parameter (expected 1..64 alphanumeric, '_' or '-' chars)");
+                return;
+            }
+            synchronized (labRetryAttempts) {
+                labRetryAttempts.remove(session);
+            }
+        } else {
+            synchronized (labRetryAttempts) {
+                labRetryAttempts.clear();
+            }
+        }
+        sendBytes(exchange, 200, "application/json; charset=utf-8",
+                "{\"reset\":true}".getBytes(StandardCharsets.UTF_8), method);
     }
 
     private void handleLabRetryOnce(HttpExchange exchange, String method, String rawQuery) throws IOException {

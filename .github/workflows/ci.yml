@@ -26,7 +26,7 @@ jobs:
           test "$(git rev-parse 'refs/tags/v1.1.0^{commit}')" = "1192b13a29068a53b98a3b0ffabf866e53328d7f"
           git diff --exit-code refs/tags/v1.0.0 -- src/main/resources/static/app.js
 
-      - name: Verify Caliber v2.0 zero-leak brand palette
+      - name: Verify Caliber v2.1 zero-leak brand palette
         run: |
           python3 -B - <<'EOF'
           import re

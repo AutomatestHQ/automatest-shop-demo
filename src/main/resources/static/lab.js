@@ -2,6 +2,7 @@
   "use strict";
 
   var STORAGE_KEY = "automatest_lab_mode";
+  var SESSION_STORAGE_KEY = "automatest_lab_session";
   var LATENCY_DELAY_MS = 350;
   var STALE_DOM_DELAY_MS = 180;
   var VALID_MODES = {
@@ -47,18 +48,65 @@
     }
   }
 
+  function readTabSessionId() {
+    try {
+      return window.sessionStorage.getItem(SESSION_STORAGE_KEY);
+    } catch (_err) {
+      return null;
+    }
+  }
+
+  function writeTabSessionId(sessionId) {
+    try {
+      if (sessionId) {
+        window.sessionStorage.setItem(SESSION_STORAGE_KEY, sessionId);
+      } else {
+        window.sessionStorage.removeItem(SESSION_STORAGE_KEY);
+      }
+    } catch (_err) {
+      // Ignore storage access restrictions
+    }
+  }
+
+  function stripLabQueryParam() {
+    if (!window.history || typeof window.history.replaceState !== "function") {
+      return;
+    }
+    try {
+      var url = new URL(window.location.href);
+      if (url.searchParams.has("lab")) {
+        url.searchParams.delete("lab");
+        var nextSearch = url.searchParams.toString();
+        var nextUrl = url.pathname + (nextSearch ? "?" + nextSearch : "") + url.hash;
+        window.history.replaceState(null, "", nextUrl);
+      }
+    } catch (_err) {
+      // Ignore URL manipulation failures
+    }
+  }
+
+  function resetServerSession(sessionId) {
+    if (!sessionId || typeof window.fetch !== "function") {
+      return;
+    }
+    window.fetch("/__lab/reset?session=" + encodeURIComponent(sessionId), { method: "POST" })
+      .then(function (resp) {
+        return resp.text();
+      })
+      .catch(function () {
+        // Ignore cleanup errors
+      });
+  }
+
   function resolveInitialMode() {
     var queryParam = readQueryLabParam();
     if (queryParam === "off" || queryParam === "none" || queryParam === "reset") {
       writeStoredMode(null);
-      if (typeof window.fetch === "function") {
-        window.fetch("/__lab/reset", { method: "POST" })
-          .then(function (resp) {
-            return resp.text();
-          })
-          .catch(function () {
-            // Ignore cleanup errors when lab mode is already off
-          });
+      stripLabQueryParam();
+      var prevSession = readTabSessionId();
+      if (prevSession) {
+        writeTabSessionId(null);
+        resetServerSession(prevSession);
       }
       return null;
     }
@@ -77,10 +125,13 @@
 
   var root = document.documentElement;
   var appShell = document.getElementById("app-shell");
+  var productsSection = document.getElementById("products-section");
+  var cartSection = document.getElementById("cart-section");
   var banner = document.getElementById("lab-banner");
   var modeLabel = document.getElementById("lab-mode-label");
   var liveStatus = document.getElementById("lab-live-status");
   var resetBtn = document.getElementById("lab-reset-btn");
+  var logoutBtn = document.getElementById("logout-btn");
   var productGrid = document.getElementById("product-grid");
   var cartItems = document.getElementById("cart-items");
   var placeOrderBtn = document.getElementById("place-order-btn");
@@ -103,6 +154,10 @@
     return Boolean(appShell && !appShell.classList.contains("hidden"));
   }
 
+  function isSectionVisible(sectionEl) {
+    return Boolean(isAuthenticatedShellVisible() && sectionEl && !sectionEl.classList.contains("hidden"));
+  }
+
   function buildSessionId() {
     retrySessionCounter += 1;
     var entropy = "";
@@ -113,7 +168,9 @@
     } else {
       entropy = Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2);
     }
-    return "lab-" + entropy + "-" + retrySessionCounter;
+    var id = "lab-" + entropy + "-" + retrySessionCounter;
+    writeTabSessionId(id);
+    return id;
   }
 
   function cancelTimer(id) {
@@ -174,6 +231,17 @@
     }
   }
 
+  function setReadyIfIdle(message) {
+    if (!activeMode) {
+      return;
+    }
+    if (Object.keys(containerTimers).length === 0) {
+      setLabState("ready", message);
+    } else if (liveStatus && typeof message === "string") {
+      liveStatus.textContent = message;
+    }
+  }
+
   function setContainerBusy(el, busy) {
     if (!el) {
       return;
@@ -226,27 +294,13 @@
     banner.classList.remove("hidden");
   }
 
-  function stripLabQueryParam() {
-    if (!window.history || typeof window.history.replaceState !== "function") {
-      return;
-    }
-    try {
-      var url = new URL(window.location.href);
-      if (url.searchParams.has("lab")) {
-        url.searchParams.delete("lab");
-        var nextSearch = url.searchParams.toString();
-        var nextUrl = url.pathname + (nextSearch ? "?" + nextSearch : "") + url.hash;
-        window.history.replaceState(null, "", nextUrl);
-      }
-    } catch (_err) {
-      // Ignore URL manipulation failures
-    }
-  }
-
   function resetLabMode() {
+    var sessionToReset = retrySessionId;
     activeMode = null;
+    retryInFlight = false;
     clearAllTimers();
     writeStoredMode(null);
+    writeTabSessionId(null);
     stripLabQueryParam();
     setContainerBusy(productGrid, false);
     setContainerBusy(cartItems, false);
@@ -256,6 +310,10 @@
     }
     if (retryAlertEl) {
       retryAlertEl.classList.add("hidden");
+    }
+    var tagged = document.querySelectorAll("[data-lab-generation]");
+    for (var i = 0; i < tagged.length; i++) {
+      tagged[i].removeAttribute("data-lab-generation");
     }
     delete root.dataset.labMode;
     delete root.dataset.labState;
@@ -268,15 +326,7 @@
     if (shopStatus) {
       shopStatus.textContent = "Wait-Lab mode reset.";
     }
-    if (typeof window.fetch === "function") {
-      window.fetch("/__lab/reset", { method: "POST" })
-        .then(function (resp) {
-          return resp.text();
-        })
-        .catch(function () {
-          // Ignore network errors during cleanup
-        });
-    }
+    resetServerSession(sessionToReset);
   }
 
   function findAddButtonBySlug(slug) {
@@ -309,7 +359,7 @@
         placeOrderBtn.disabled = false;
         placeOrderBtn.removeAttribute("aria-busy");
       }
-      setLabState("ready", label + " ready (" + LATENCY_DELAY_MS + "ms).");
+      setReadyIfIdle(label + " ready (" + LATENCY_DELAY_MS + "ms).");
     }, LATENCY_DELAY_MS);
   }
 
@@ -335,7 +385,7 @@
     }
     setLabState("stabilizing", "Refreshing " + label + " DOM...");
     scheduleContainerTimer(slotKey, function () {
-      if (!container || activeMode !== "stale-dom") {
+      if (!container || activeMode !== "stale-dom" || !isAuthenticatedShellVisible()) {
         return;
       }
       var children = Array.prototype.slice.call(container.children);
@@ -362,9 +412,9 @@
           }
         }
         root.dataset.labDomGeneration = String(staleGeneration);
-        setLabState("ready", "DOM refreshed (generation " + staleGeneration + ").");
+        setReadyIfIdle("DOM refreshed (generation " + staleGeneration + ").");
       } else {
-        setLabState("ready", label + " ready.");
+        setReadyIfIdle(label + " ready.");
       }
     }, STALE_DOM_DELAY_MS);
   }
@@ -398,6 +448,10 @@
         setLabState("loading", "Adding item (" + LATENCY_DELAY_MS + "ms delay)...");
         scheduleContainerTimer("catalog", function () {
           setContainerBusy(productGrid, false);
+          if (!isSectionVisible(productsSection)) {
+            setReadyIfIdle("Add-to-cart cancelled (navigated away).");
+            return;
+          }
           var freshBtn = findAddButtonBySlug(slug);
           if (freshBtn) {
             bypassAddClick = true;
@@ -406,9 +460,9 @@
             } finally {
               bypassAddClick = false;
             }
-            setLabState("ready", "Item added to cart (" + LATENCY_DELAY_MS + "ms).");
+            setReadyIfIdle("Item added to cart (" + LATENCY_DELAY_MS + "ms).");
           } else {
-            setLabState("ready", "Add-to-cart cancelled (item no longer visible).");
+            setReadyIfIdle("Add-to-cart cancelled (item no longer visible).");
           }
         }, LATENCY_DELAY_MS);
         return;
@@ -427,13 +481,17 @@
         scheduleContainerTimer("checkout", function () {
           placeOrderBtn.disabled = false;
           placeOrderBtn.removeAttribute("aria-busy");
+          if (!isSectionVisible(cartSection)) {
+            setReadyIfIdle("Checkout cancelled (navigated away).");
+            return;
+          }
           bypassOrderClick = true;
           try {
             placeOrderBtn.click();
           } finally {
             bypassOrderClick = false;
           }
-          setLabState("ready", "Order confirmed (" + LATENCY_DELAY_MS + "ms).");
+          setReadyIfIdle("Order confirmed (" + LATENCY_DELAY_MS + "ms).");
         }, LATENCY_DELAY_MS);
       }
     }, true);
@@ -586,6 +644,25 @@
 
   if (resetBtn) {
     resetBtn.addEventListener("click", resetLabMode);
+  }
+
+  if (logoutBtn) {
+    logoutBtn.addEventListener("click", function () {
+      if (!activeMode) {
+        return;
+      }
+      clearAllTimers();
+      setContainerBusy(productGrid, false);
+      setContainerBusy(cartItems, false);
+      if (placeOrderBtn) {
+        placeOrderBtn.disabled = false;
+        placeOrderBtn.removeAttribute("aria-busy");
+      }
+      if (retryAlertEl) {
+        retryAlertEl.classList.add("hidden");
+      }
+      setLabState("ready", "Signed out.");
+    });
   }
 
   root.dataset.labMode = activeMode;

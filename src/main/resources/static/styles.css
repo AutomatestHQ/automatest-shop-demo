@@ -313,9 +313,9 @@ code, .mono {
   min-height: 100vh;
   min-height: 100svh;
   display: flex;
-  align-items: center;
+  align-items: flex-start;
   justify-content: center;
-  padding: 32px 16px;
+  padding: clamp(32px, 10vh, 108px) 16px 32px;
   background: var(--login-bg);
 }
 
@@ -373,6 +373,7 @@ code, .mono {
   align-items: center;
   justify-content: center;
   gap: 8px;
+  min-width: 124px;
   height: 38px;
   padding: 0 14px;
   border-radius: 8px;
@@ -1392,7 +1393,8 @@ code, .mono {
   display: inline-flex;
   align-items: center;
   gap: 12px;
-  padding: 6px 8px 6px 16px;
+  padding-block: 6px;
+  padding-inline: 16px 8px;
   border-radius: 999px;
   border: 1px solid var(--lab-banner-border);
   background: var(--lab-banner-bg);
@@ -1477,7 +1479,8 @@ html[data-lab-mode] .login-wrapper {
 @media (max-width: 520px) {
   .lab-banner {
     border-radius: var(--radius-lg);
-    padding: 8px 8px 8px 14px;
+    padding-block: 8px;
+    padding-inline: 14px 8px;
   }
 
   html[data-lab-mode] .shell-main {

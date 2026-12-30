@@ -943,14 +943,17 @@ class ShopDemoServerTest {
             assertSecurityHeaders(getResp, "GET " + labEp);
         }
 
-        // Missing, invalid, or duplicate session parameter fails closed with 400
+        // Missing, invalid, or duplicate session parameter fails closed with 400 (including /__lab/reset?session=...)
         String tooLongSession = "a".repeat(65);
         for (String badEp : List.of(
                 "/__lab/retry-once",
                 "/__lab/retry-once?session=",
                 "/__lab/retry-once?session=bad/path",
                 "/__lab/retry-once?session=" + tooLongSession,
-                "/__lab/retry-once?session=a&session=b"
+                "/__lab/retry-once?session=a&session=b",
+                "/__lab/reset?session=",
+                "/__lab/reset?session=bad/path",
+                "/__lab/reset?session=a&session=b"
         )) {
             HttpResponse<String> badResp = client.send(
                     HttpRequest.newBuilder(URI.create(baseUrl + badEp))
@@ -960,6 +963,16 @@ class ShopDemoServerTest {
             assertEquals(400, badResp.statusCode(), "Expected 400 for POST " + badEp);
             assertSecurityHeaders(badResp, "POST " + badEp);
         }
+        assertThrows(IllegalArgumentException.class, () -> ShopDemoServer.extractQueryParam("session=%ZZ", "session"));
+
+        HttpResponse<Void> headRetry = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=s1"))
+                        .method("HEAD", HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.discarding()
+        );
+        assertEquals(405, headRetry.statusCode());
+        assertEquals("POST", headRetry.headers().firstValue("Allow").orElse(""));
+        assertSecurityHeaders(headRetry, "HEAD /__lab/retry-once");
 
         // Deterministic HTTP 429 -> 200 -> 429 lifecycle for retry-once
         HttpResponse<String> first = client.send(
@@ -1009,6 +1022,46 @@ class ShopDemoServerTest {
         );
         assertEquals(429, afterReset.statusCode());
 
+        // Session-scoped POST /__lab/reset?session=<id> resets ONLY that session, isolating concurrent workers
+        assertEquals(429, client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=worker-a"))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()
+        ).statusCode());
+        assertEquals(429, client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=worker-b"))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()
+        ).statusCode());
+        HttpResponse<String> scopedReset = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/reset?session=worker-a"))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(200, scopedReset.statusCode());
+        assertEquals(429, client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=worker-a"))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()
+        ).statusCode(), "Scoped reset must reset target worker-a back to 429");
+        assertEquals(200, client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=worker-b"))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()
+        ).statusCode(), "Scoped reset for worker-a must not wipe concurrent worker-b");
+
+        // Global reset clears all pending sessions before LRU eviction check
+        assertEquals(200, client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/reset"))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()
+        ).statusCode());
+        assertEquals(429, client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=junit-session-1"))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()
+        ).statusCode());
+
         // Bounded LRU eviction evicts only oldest entry and preserves active recent sessions (no global wipe)
         HttpResponse<String> recentFirst = client.send(
                 HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=recent-survivor"))
@@ -1024,13 +1077,19 @@ class ShopDemoServerTest {
             );
             assertEquals(429, filler.statusCode());
         }
-        // Oldest session (junit-session-1) was evicted, while recent-survivor must still resolve to 200 on 2nd attempt
+        // Oldest session (junit-session-1) was evicted (returns 429), while recent-survivor resolves to 200
         HttpResponse<String> recentSecond = client.send(
                 HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=recent-survivor"))
                         .POST(HttpRequest.BodyPublishers.noBody()).build(),
                 HttpResponse.BodyHandlers.ofString()
         );
         assertEquals(200, recentSecond.statusCode(), "LRU eviction must preserve active recent sessions");
+        HttpResponse<String> eldestEvicted = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__lab/retry-once?session=junit-session-1"))
+                        .POST(HttpRequest.BodyPublishers.noBody()).build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(429, eldestEvicted.statusCode(), "LRU eviction must evict eldest session back to 429");
     }
 
     private static byte[] loadClasspathBytes(String path) throws Exception {
