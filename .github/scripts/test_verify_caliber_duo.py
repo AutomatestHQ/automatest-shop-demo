@@ -508,7 +508,89 @@ class StylesCssDarkModeAndContractTests(unittest.TestCase):
     def test_live_styles_css_dark_mode_and_contract_pass(self) -> None:
         styles = (REPO_ROOT / "src/main/resources/static/styles.css").read_text(encoding="utf-8")
         self.assertEqual(vcd.verify_styles_css_dark_mode(styles), [])
+        self.assertEqual(vcd.verify_styles_css_contrast_parity(styles), [])
         vcd.verify_styles_css_contract(styles)
+
+    def test_contrast_parity_and_dark_theme_attr_negative_cases(self) -> None:
+        live_styles = (REPO_ROOT / "src/main/resources/static/styles.css").read_text(encoding="utf-8")
+
+        # Raw #005596 text inside dark-mode block rejected
+        raw_sapphire_dark = (
+            ":root { --accent-hover: #00335C; }\n"
+            '@media (prefers-color-scheme: dark) { :root { --accent-hover: #005596; --text-primary: #005596; } }\n'
+            ".btn:hover { background: var(--accent-hover); }\n"
+        )
+        self.assertTrue(
+            any("#005596" in v for v in vcd.verify_styles_css_dark_mode(raw_sapphire_dark))
+        )
+
+        # Forbidden #00335C inside [data-theme="dark"] block rejected
+        attr_dark_navy = (
+            ":root { --accent-hover: #00335C; }\n"
+            "@media (prefers-color-scheme: dark) { :root { --accent-hover: #005596; } }\n"
+            ':root[data-theme="dark"] { --text-heading: #00335C; }\n'
+            ".btn:hover { background: var(--accent-hover); }\n"
+        )
+        self.assertTrue(
+            any("#00335C" in v for v in vcd.verify_styles_css_dark_mode(attr_dark_navy))
+        )
+
+        # Raw #005596 text on dark [data-theme="dark"] rejected by contrast parity gate
+        bad_text_dark = live_styles.replace(
+            ':root[data-theme="dark"] {\n  color-scheme: dark;\n  --bg-page: #0F172A;\n  --surface: #162033;\n  --surface-alt: #1E293B;\n  --slate-200: #334155;\n  --text-primary: #FFFFFF;',
+            ':root[data-theme="dark"] {\n  color-scheme: dark;\n  --bg-page: #0F172A;\n  --surface: #162033;\n  --surface-alt: #1E293B;\n  --slate-200: #334155;\n  --text-primary: #005596;',
+            1,
+        )
+        self.assertTrue(vcd.verify_styles_css_contrast_parity(bad_text_dark))
+
+        # Low-contrast light control border (#CBD5E1 -> 1.48:1 < 3.0:1) rejected
+        low_border_light = live_styles.replace("--control-border: #64748B;", "--control-border: #CBD5E1;")
+        self.assertTrue(
+            any("light contrast --control-border" in v and "< 3.0:1" in v for v in vcd.verify_styles_css_contrast_parity(low_border_light))
+        )
+
+        # Missing :root[data-theme="dark"] block rejected
+        missing_dark_attr = live_styles.replace(':root[data-theme="dark"]', ':root[data-other="dark"]')
+        self.assertTrue(
+            any('data-theme="dark"' in v for v in vcd.verify_styles_css_contrast_parity(missing_dark_attr))
+        )
+
+        # R1 regression: deleting --text-primary from :root[data-theme="light"] leaks dark #FFFFFF on #FFFFFF under OS dark
+        missing_light_override = live_styles.replace(
+            ':root[data-theme="light"] {\n  color-scheme: light;\n  --slate-200: #E2E8F0;\n  --bg-page: #F8FAFC;\n  --surface: #FFFFFF;\n  --surface-alt: #F1F5F9;\n  --text-primary: #0F172A;',
+            ':root[data-theme="light"] {\n  color-scheme: light;\n  --slate-200: #E2E8F0;\n  --bg-page: #F8FAFC;\n  --surface: #FFFFFF;\n  --surface-alt: #F1F5F9;',
+            1,
+        )
+        self.assertTrue(
+            any("light-under-dark-media" in v and "--text-primary" in v for v in vcd.verify_styles_css_contrast_parity(missing_light_override))
+        )
+
+        # R1 regression: var(--brand-sapphire), rgb(), #RRGGBBAA, or unparseable override in dark fails closed
+        for bad_val in ("var(--brand-sapphire)", "rgb(10, 20, 40)", "#005596ff", "color-mix(in srgb, #005596, black)"):
+            with self.subTest(bad_dark_text_override=bad_val):
+                mutated = live_styles.replace(
+                    ':root[data-theme="dark"] {\n  color-scheme: dark;\n  --bg-page: #0F172A;\n  --surface: #162033;\n  --surface-alt: #1E293B;\n  --slate-200: #334155;\n  --text-primary: #FFFFFF;',
+                    f':root[data-theme="dark"] {{\n  color-scheme: dark;\n  --bg-page: #0F172A;\n  --surface: #162033;\n  --surface-alt: #1E293B;\n  --slate-200: #334155;\n  --text-primary: #FFFFFF;\n  --text-primary: {bad_val};',
+                    1,
+                )
+                self.assertTrue(vcd.verify_styles_css_contrast_parity(mutated))
+
+        # R1 regression: [data-theme="dark" i] flagged, :not([data-theme="dark"]) NOT falsely flagged
+        case_flag_dark = (
+            ":root { --accent-hover: #00335C; }\n"
+            "@media (prefers-color-scheme: dark) { :root { --accent-hover: #005596; } }\n"
+            ':root[data-theme="dark" i] { color: #00335C; }\n'
+            ".btn:hover { background: var(--accent-hover); }\n"
+        )
+        self.assertTrue(any("#00335C" in v for v in vcd.verify_styles_css_dark_mode(case_flag_dark)))
+
+        not_dark_rule = (
+            ":root { --accent-hover: #00335C; }\n"
+            "@media (prefers-color-scheme: dark) { :root { --accent-hover: #005596; } }\n"
+            ':root:not([data-theme="dark"]) .heading { color: #00335C; }\n'
+            ".btn:hover { background: var(--accent-hover); }\n"
+        )
+        self.assertEqual(vcd.verify_styles_css_dark_mode(not_dark_rule), [])
 
     def test_string_with_comment_open_does_not_desync_dark_mode_or_contract(self) -> None:
         valid_with_slash_star_string = (

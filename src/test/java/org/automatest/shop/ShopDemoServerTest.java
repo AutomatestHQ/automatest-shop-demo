@@ -104,6 +104,7 @@ class ShopDemoServerTest {
     void zeroFlagStaticAssetsMatchClasspathAndDisableRuntimeEndpoint() throws Exception {
         assertArrayEquals(loadClasspathBytes("/static/index.html"), getBytes("/"));
         assertEquals(V1_APP_JS_SHA256, BenchmarkConfig.sha256Hex(getBytes("/app.js")));
+        assertArrayEquals(loadClasspathBytes("/static/theme.js"), getBytes("/theme.js"));
         assertArrayEquals(loadClasspathBytes("/static/styles.css"), getBytes("/styles.css"));
 
         byte[] expectedFavicon = loadClasspathBytes("/static/favicon.svg");
@@ -200,6 +201,10 @@ class ShopDemoServerTest {
         assertTrue(html.contains("data-geometry=\"caliber-v1\""));
         assertTrue(html.contains("<meta name=\"color-scheme\" content=\"light dark\">"));
         assertTrue(html.contains("<link rel=\"icon\" type=\"image/svg+xml\" href=\"/favicon.svg\">"));
+        assertTrue(html.contains("<script src=\"/theme.js\"></script>"));
+        assertTrue(html.indexOf("<script src=\"/theme.js\"></script>") < html.indexOf("<link rel=\"stylesheet\" href=\"/styles.css\">"));
+        assertTrue(html.contains("data-testid=\"theme-toggle-login\""));
+        assertTrue(html.contains("data-testid=\"theme-toggle-nav\""));
         assertTrue(html.contains("<link rel=\"stylesheet\" href=\"/fonts/caliber-duo.css\">"));
         assertTrue(html.contains("<link rel=\"stylesheet\" href=\"/styles.css\">"));
         assertTrue(html.contains("<script src=\"/app.js\"></script>"));
@@ -317,6 +322,88 @@ class ShopDemoServerTest {
         assertTrue(html.contains("id=\"street-address\""));
         assertTrue(html.contains("id=\"city\""));
         assertTrue(html.contains("id=\"country\""));
+    }
+
+    @Test
+    void strictSecurityHeadersEnforcedOnAllResponses() throws Exception {
+        for (String path : List.of(
+                "/",
+                "/index.html",
+                "/styles.css",
+                "/app.js",
+                "/theme.js",
+                "/health",
+                "/healthz",
+                "/favicon.svg",
+                "/automatest-lockup-light.svg",
+                "/automatest-lockup-dark.svg",
+                "/fonts/caliber-duo.css",
+                "/__benchmark/ready",
+                "/does-not-exist",
+                "/?bench_profile=D9"
+        )) {
+            HttpResponse<String> resp = client.send(
+                    HttpRequest.newBuilder(URI.create(baseUrl + path)).GET().build(),
+                    HttpResponse.BodyHandlers.ofString()
+            );
+            assertSecurityHeaders(resp, "GET " + path);
+        }
+
+        HttpResponse<Void> headResp = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/"))
+                        .method("HEAD", HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                HttpResponse.BodyHandlers.discarding()
+        );
+        assertEquals(200, headResp.statusCode());
+        assertSecurityHeaders(headResp, "HEAD /");
+
+        HttpResponse<String> post405 = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/api/cart"))
+                        .POST(HttpRequest.BodyPublishers.ofString("{}"))
+                        .build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(405, post405.statusCode());
+        assertSecurityHeaders(post405, "POST /api/cart");
+
+        HttpResponse<String> reset200 = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/__benchmark/reset"))
+                        .POST(HttpRequest.BodyPublishers.noBody())
+                        .build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(200, reset200.statusCode());
+        assertSecurityHeaders(reset200, "POST /__benchmark/reset");
+
+        HttpResponse<String> themeJs = client.send(
+                HttpRequest.newBuilder(URI.create(baseUrl + "/theme.js")).GET().build(),
+                HttpResponse.BodyHandlers.ofString()
+        );
+        assertEquals(200, themeJs.statusCode());
+        assertEquals("application/javascript; charset=utf-8",
+                themeJs.headers().firstValue("Content-Type").orElse(""));
+        assertNoOracleLeak(themeJs.body(), false);
+        assertNoOracleLeak(themeJs.headers().map().toString(), false);
+    }
+
+    private static void assertSecurityHeaders(HttpResponse<?> resp, String label) {
+        String csp = resp.headers().firstValue("Content-Security-Policy").orElse("");
+        assertEquals(ShopDemoServer.CONTENT_SECURITY_POLICY, csp, label + ": CSP mismatch");
+        assertFalse(csp.contains("unsafe-inline"), label + ": CSP must not allow unsafe-inline");
+        assertFalse(csp.contains("unsafe-eval"), label + ": CSP must not allow unsafe-eval");
+        assertEquals("nosniff",
+                resp.headers().firstValue("X-Content-Type-Options").orElse(""),
+                label + ": missing X-Content-Type-Options");
+        assertEquals("no-referrer",
+                resp.headers().firstValue("Referrer-Policy").orElse(""),
+                label + ": missing Referrer-Policy");
+        assertEquals("DENY",
+                resp.headers().firstValue("X-Frame-Options").orElse(""),
+                label + ": missing X-Frame-Options");
+        assertEquals(ShopDemoServer.PERMISSIONS_POLICY,
+                resp.headers().firstValue("Permissions-Policy").orElse(""),
+                label + ": missing Permissions-Policy");
     }
 
     @Test

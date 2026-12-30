@@ -34,7 +34,7 @@ jobs:
           from pathlib import Path
 
           sys.path.insert(0, ".github/scripts")
-          from verify_caliber_duo import verify_styles_css_dark_mode
+          from verify_caliber_duo import verify_styles_css_contrast_parity, verify_styles_css_dark_mode
 
           text_exts = {".java", ".html", ".css", ".js", ".svg", ".xml", ".properties", ".txt", ".md"}
           banned_hexes = [
@@ -84,11 +84,12 @@ jobs:
 
           css = Path("src/main/resources/static/styles.css").read_text(encoding="utf-8")
           violations.extend(verify_styles_css_dark_mode(css))
+          violations.extend(verify_styles_css_contrast_parity(css))
 
           if violations:
               print("\n".join(violations), file=sys.stderr)
               sys.exit(1)
-          print(f"Caliber v2.0 zero-leak check passed ({len(banned_hexes)} hex+rgb colors).")
+          print(f"Caliber v2.1 zero-leak & contrast parity check passed ({len(banned_hexes)} hex+rgb colors).")
           EOF
 
       - name: Verify frozen course DOM selectors, routes, and localStorage contract
@@ -109,6 +110,7 @@ jobs:
               'data-geometry="caliber-v1"',
               '<meta name="color-scheme" content="light dark">',
               '<link rel="icon" type="image/svg+xml" href="/favicon.svg">',
+              '<script src="/theme.js"></script>',
               '<link rel="stylesheet" href="/fonts/caliber-duo.css">',
               '<link rel="stylesheet" href="/styles.css">',
               '<script src="/app.js"></script>',
@@ -190,7 +192,7 @@ jobs:
 
           verify_styles_css_contract(css)
 
-          for route in ['"/health", "/healthz"', '"/", "/index.html"', '"/styles.css"', '"/app.js"', '"/favicon.ico", "/favicon.svg"', '"/fonts/caliber-duo.css"', '"/automatest-lockup-light.svg"', '"/automatest-lockup-dark.svg"']:
+          for route in ['"/health", "/healthz"', '"/", "/index.html"', '"/styles.css"', '"/app.js"', '"/theme.js"', '"/favicon.ico", "/favicon.svg"', '"/fonts/caliber-duo.css"', '"/automatest-lockup-light.svg"', '"/automatest-lockup-dark.svg"']:
               assert route in server, f"Missing server route: {route}"
           print("Course DOM/route/localStorage contract verified.")
           EOF
@@ -566,17 +568,74 @@ jobs:
           npx playwright install --with-deps chromium
           npm run e2e
 
-  docker-smoke:
+  dependency-vulnerability-check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+          cache: maven
+
+      - name: Generate Maven CycloneDX SBOM (all scopes)
+        run: |
+          mvn -B -ntp -Psbom verify
+          test -s target/bom.json
+          grep -q '"junit-jupiter"' target/bom.json
+
+      - name: Scan Maven SBOM for HIGH/CRITICAL vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: sbom
+          scan-ref: target/bom.json
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Scan E2E Node lockfile for HIGH/CRITICAL vulnerabilities (Trivy)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_INCLUDE_DEV_DEPS: 'true'
+        with:
+          scan-type: fs
+          scan-ref: e2e
+          scanners: vuln
+          format: table
+          exit-code: '1'
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+  docker-smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify Dockerfile digest-pinned base images
+        run: |
+          python3 -B - <<'EOF'
+          import re
+          from pathlib import Path
+
+          lines = [l.strip() for l in Path("Dockerfile").read_text(encoding="utf-8").splitlines() if l.strip().upper().startswith("FROM ")]
+          assert len(lines) >= 2, f"Expected multi-stage Dockerfile, found {len(lines)} FROM lines"
+          for line in lines:
+              assert re.search(r"@sha256:[0-9a-f]{64}\b", line), f"Unpinned FROM base image: {line}"
+          print(f"Verified {len(lines)} digest-pinned Dockerfile FROM stages.")
+          EOF
+
       - name: Build hardened image
         run: docker build -t automatest-shop-demo:ci .
 
       - name: Verify non-root user
-        run: test "$(docker run --rm --entrypoint id automatest-shop-demo:ci -u)" = "10001"
+        run: |
+          uid="$(docker run --rm --entrypoint id automatest-shop-demo:ci -u)"
+          test "$uid" != "0"
+          test "$uid" = "10001"
 
       - name: Verify Docker invalid-arg fails closed with exit 2
         run: |
@@ -586,12 +645,22 @@ jobs:
           set -e
           test "$code" -eq 2
 
-      - name: Smoke OFF, D1, and D6 containers
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install Playwright Chromium for containerized E2E journey
+        run: |
+          cd e2e
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+
+      - name: Smoke hardened OFF (headers + healthcheck + Playwright E2E), D1, and D6 containers
         run: |
           expected_health='{"status":"UP","app":"automatest-shop-demo","version":"1.0.0"}'
           wait_ready() {
             local port="$1"
-            for _ in $(seq 1 20); do
+            for _ in $(seq 1 30); do
               if curl -fsS "http://127.0.0.1:${port}/healthz" >/dev/null; then
                 return 0
               fi
@@ -608,19 +677,53 @@ jobs:
               ! printf '%s\n%s\n' "$body" "$hdrs" | grep -qiE 'd[1-6]|seed|oracle|mutationprofile|negativeoracle'
             done
           }
+          check_security_headers() {
+            local port="$1"
+            for ep in / /styles.css /app.js /theme.js /health /healthz; do
+              hdrs="$(curl -fsSI "http://127.0.0.1:${port}${ep}" | tr -d '\r')"
+              for directive in "default-src 'self'" "script-src 'self'" "style-src 'self'" "img-src 'self'" "font-src 'self'" "connect-src 'self'" "object-src 'none'" "base-uri 'none'" "frame-ancestors 'none'" "form-action 'self'"; do
+                printf '%s\n' "$hdrs" | grep -qi "^content-security-policy:.*${directive}"
+              done
+              ! printf '%s\n' "$hdrs" | grep -qiE '^content-security-policy:.*(unsafe-inline|unsafe-eval)'
+              printf '%s\n' "$hdrs" | grep -qi '^x-content-type-options: nosniff$'
+              printf '%s\n' "$hdrs" | grep -qi '^referrer-policy: no-referrer$'
+              printf '%s\n' "$hdrs" | grep -qi '^x-frame-options: DENY$'
+              printf '%s\n' "$hdrs" | grep -qi '^permissions-policy: camera=(), microphone=(), geolocation=()$'
+            done
+          }
 
-          docker run -d --name shop-off -p 18200:8080 automatest-shop-demo:ci
+          docker run -d --name shop-off \
+            --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+            -p 18200:8080 automatest-shop-demo:ci
           trap "docker rm -f shop-off shop-d1 shop-d6 >/dev/null 2>&1 || true" EXIT
           wait_ready 18200
           check_no_leak 18200
+          check_security_headers 18200
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18200/__benchmark/runtime.js)" -eq 404
 
-          docker run -d --name shop-d1 -p 18201:8080 automatest-shop-demo:ci --benchmark-mutation-profile=D1 --benchmark-seed=42
+          healthy=0
+          for _ in $(seq 1 30); do
+            status="$(docker inspect --format '{{.State.Health.Status}}' shop-off)"
+            if [ "$status" = "healthy" ]; then
+              healthy=1
+              break
+            fi
+            sleep 1
+          done
+          test "$healthy" -eq 1
+
+          (cd e2e && SHOP_BASE_URL=http://127.0.0.1:18200 npm run e2e)
+
+          docker run -d --name shop-d1 \
+            --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+            -p 18201:8080 automatest-shop-demo:ci --benchmark-mutation-profile=D1 --benchmark-seed=42
           wait_ready 18201
           check_no_leak 18201
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18201/__benchmark/runtime.js)" -eq 200
 
-          docker run -d --name shop-d6 -p 18202:8080 automatest-shop-demo:ci --benchmark-negative-oracle=D6 --benchmark-seed=42
+          docker run -d --name shop-d6 \
+            --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
+            -p 18202:8080 automatest-shop-demo:ci --benchmark-negative-oracle=D6 --benchmark-seed=42
           wait_ready 18202
           check_no_leak 18202
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18202/__benchmark/runtime.js)" -eq 200

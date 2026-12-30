@@ -6,6 +6,7 @@
   <meta name="color-scheme" content="light dark">
   <title>Automatest Demo Shop — Pure Selenium Testbed</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+  <script src="/theme.js"></script>
   <link rel="stylesheet" href="/fonts/caliber-duo.css">
   <link rel="stylesheet" href="/styles.css">
 </head>
@@ -14,10 +15,15 @@
   <main id="login-view" data-testid="login-view" class="login-wrapper">
     <div class="login-card">
       <div class="brand-header">
-        <picture class="brand-lockup">
-          <source media="(prefers-color-scheme: dark)" srcset="/automatest-lockup-dark.svg">
-          <img src="/automatest-lockup-light.svg" alt="Automatest" width="962" height="240" data-geometry="caliber-v1">
-        </picture>
+        <div class="brand-header-top">
+          <span class="brand-lockup">
+            <img class="brand-lockup-img brand-lockup-light" src="/automatest-lockup-light.svg" alt="Automatest" width="962" height="240" data-geometry="caliber-v1">
+            <img class="brand-lockup-img brand-lockup-dark" src="/automatest-lockup-dark.svg" alt="" aria-hidden="true" width="962" height="240" data-geometry="caliber-v1">
+          </span>
+          <button id="theme-toggle-login" data-testid="theme-toggle-login" data-theme-toggle="true" type="button" class="theme-toggle-btn" aria-pressed="false">
+            <span class="theme-toggle-label">Dark Mode</span>
+          </button>
+        </div>
         <div>
           <span class="brand-pill">PURE SELENIUM WEBDRIVER TESTBED</span>
           <h1>Automatest Demo Shop</h1>
@@ -62,7 +68,10 @@
     <header class="top-navbar">
       <div class="nav-inner">
         <div class="nav-brand">
-          <img class="nav-lockup" src="/automatest-lockup-dark.svg" alt="Automatest" width="962" height="240" data-geometry="caliber-v1">
+          <span class="nav-lockup-wrap">
+            <img class="nav-lockup brand-lockup-light" src="/automatest-lockup-light.svg" alt="Automatest" width="962" height="240" data-geometry="caliber-v1">
+            <img class="nav-lockup brand-lockup-dark" src="/automatest-lockup-dark.svg" alt="" aria-hidden="true" width="962" height="240" data-geometry="caliber-v1">
+          </span>
           <div class="nav-brand-copy">
             <span class="nav-brand-title">Automatest Hardware Store</span>
             <span class="nav-brand-tag">Selenium WebDriver Practice Lab</span>
@@ -77,6 +86,7 @@
           <button id="nav-products" data-testid="nav-products" type="button" class="nav-btn active">Products</button>
           <button id="nav-cart" data-testid="nav-cart" type="button" class="nav-btn">Cart (<span id="cart-badge" data-testid="cart-count">0</span>)</button>
           <button id="nav-orders" data-testid="nav-orders" type="button" class="nav-btn">Orders</button>
+          <button id="theme-toggle-nav" data-testid="theme-toggle-nav" data-theme-toggle="true" type="button" class="nav-btn theme-toggle-btn" aria-pressed="false"><span class="theme-toggle-label">Dark Mode</span></button>
           <button id="logout-btn" data-testid="logout-btn" type="button" class="nav-btn logout-btn">Logout</button>
         </nav>
       </div>
