@@ -11,8 +11,10 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+  <a id="skip-to-content" data-testid="skip-to-content" href="#shell-main" class="skip-link">Skip to main content</a>
+
   <!-- LOGIN VIEW (shown when automatest_user is absent) -->
-  <main id="login-view" data-testid="login-view" class="login-wrapper">
+  <main id="login-view" data-testid="login-view" class="login-wrapper" tabindex="-1">
     <div class="login-card">
       <div class="brand-header">
         <div class="brand-header-top">
@@ -98,7 +100,7 @@
       </div>
     </header>
 
-    <main class="shell-main">
+    <main id="shell-main" class="shell-main" tabindex="-1">
       <!-- 1. PRODUCT CATALOG VIEW -->
       <section id="products-section" data-testid="products-section" class="view-section">
         <div class="catalog-toolbar">
@@ -215,6 +217,37 @@
         <div id="orders-list" data-testid="orders-list" class="orders-list"></div>
       </section>
     </main>
+
+    <footer class="shell-footer">
+      <div class="shell-footer-inner">
+        <span class="shell-footer-note">Full keyboard navigation · WCAG 2.2 AA · Local browser storage</span>
+        <button id="keyboard-help-btn" data-testid="keyboard-help-btn" type="button" class="footer-help-btn" aria-haspopup="dialog" aria-controls="a11y-modal">Keyboard Shortcuts</button>
+      </div>
+    </footer>
+  </div>
+
+  <div id="a11y-modal" data-testid="a11y-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="a11y-modal-title" aria-describedby="a11y-modal-desc">
+    <div class="modal-card">
+      <div class="modal-header">
+        <h2 id="a11y-modal-title">Keyboard Shortcuts</h2>
+        <button id="a11y-modal-close" data-testid="a11y-modal-close" type="button" class="modal-close-btn" aria-label="Close keyboard shortcuts dialog">&#10005;</button>
+      </div>
+      <p id="a11y-modal-desc" class="modal-desc">Every storefront flow is operable by keyboard alone without pointer input.</p>
+      <dl class="shortcuts-list">
+        <div class="shortcut-row">
+          <dt><kbd>Tab</kbd> / <kbd>Shift</kbd> + <kbd>Tab</kbd></dt>
+          <dd>Move focus forward or backward across controls</dd>
+        </div>
+        <div class="shortcut-row">
+          <dt><kbd>Enter</kbd> / <kbd>Space</kbd></dt>
+          <dd>Activate buttons, add items, and submit forms</dd>
+        </div>
+        <div class="shortcut-row">
+          <dt><kbd>Escape</kbd></dt>
+          <dd>Close this dialog and restore focus to trigger</dd>
+        </div>
+      </dl>
+    </div>
   </div>
 
   <div id="shop-live-status" data-testid="shop-live-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>

@@ -43,6 +43,9 @@ public final class ShopDemoServer {
     static final String SEED_STATE_PATH = "/__benchmark/seed-state";
     static final String LAB_RETRY_ONCE_PATH = "/__lab/retry-once";
     static final String LAB_RESET_PATH = "/__lab/reset";
+    static final String API_HEALTH_PATH = "/api/health";
+    static final String API_PRODUCTS_PATH = "/api/products";
+    static final String API_OPENAPI_PATH = "/api/openapi.json";
 
     private static final Set<String> ALLOWED_LAB_MODES =
             Set.of("latency", "stale-dom", "retry-once", "off", "none", "reset");
@@ -68,6 +71,7 @@ public final class ShopDemoServer {
     private final byte[] caliberTextRegularBytes;
     private final byte[] lockupLightSvgBytes;
     private final byte[] lockupDarkSvgBytes;
+    private final byte[] openApiJsonBytes;
     private final byte[] runtimeJsBytes;
     private final AtomicLong probeSequence = new AtomicLong(0);
     private final AtomicLong stateEpoch = new AtomicLong(0);
@@ -98,6 +102,7 @@ public final class ShopDemoServer {
         this.caliberTextRegularBytes = loadClasspathAsset("/static/fonts/CaliberText-Regular.woff2");
         this.lockupLightSvgBytes = loadClasspathAsset("/static/automatest-lockup-light.svg");
         this.lockupDarkSvgBytes = loadClasspathAsset("/static/automatest-lockup-dark.svg");
+        this.openApiJsonBytes = loadClasspathAsset("/static/openapi.json");
 
         if (config.isActive()) {
             this.runtimeJsBytes = BenchmarkRuntimeScript.generate(config);
@@ -198,6 +203,7 @@ public final class ShopDemoServer {
 
             if (RESET_PATH.equals(path)) {
                 if (!"POST".equalsIgnoreCase(method)) {
+                    exchange.getResponseHeaders().set("Allow", "POST");
                     sendMethodNotAllowed(exchange, method);
                     return;
                 }
@@ -241,6 +247,7 @@ public final class ShopDemoServer {
             }
 
             if (!"GET".equalsIgnoreCase(method) && !"HEAD".equalsIgnoreCase(method)) {
+                exchange.getResponseHeaders().set("Allow", "GET, HEAD");
                 sendMethodNotAllowed(exchange, method);
                 return;
             }
@@ -248,11 +255,19 @@ public final class ShopDemoServer {
             String rawQuery = exchange.getRequestURI().getRawQuery();
 
             switch (path) {
-                case "/health", "/healthz" -> sendBytes(
+                case "/health", "/healthz", API_HEALTH_PATH -> sendBytes(
                         exchange,
                         200,
                         "application/json; charset=utf-8",
                         HEALTH_JSON.getBytes(StandardCharsets.UTF_8),
+                        method
+                );
+                case API_PRODUCTS_PATH -> handleApiProducts(exchange, method, rawQuery);
+                case API_OPENAPI_PATH -> sendBytes(
+                        exchange,
+                        200,
+                        "application/json; charset=utf-8",
+                        openApiJsonBytes,
                         method
                 );
                 case READY_PATH -> {
@@ -357,6 +372,24 @@ public final class ShopDemoServer {
             }
         } finally {
             exchange.close();
+        }
+    }
+
+    private void handleApiProducts(HttpExchange exchange, String method, String rawQuery) throws IOException {
+        String category;
+        try {
+            category = extractQueryParam(rawQuery, "category");
+            var products = ProductCatalog.filterByCategory(category);
+            String json = ProductCatalog.toJson(products);
+            sendBytes(
+                    exchange,
+                    200,
+                    "application/json; charset=utf-8",
+                    json.getBytes(StandardCharsets.UTF_8),
+                    method
+            );
+        } catch (IllegalArgumentException ex) {
+            sendBadRequest(exchange, method, ex.getMessage());
         }
     }
 
