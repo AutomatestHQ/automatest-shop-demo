@@ -24,9 +24,13 @@
 
 ## HTTP Routes
 
-- `GET /health`, `GET /healthz`: Returns `{"status":"UP","app":"automatest-shop-demo","version":"1.0.0"}`.
-- `GET /`, `GET /index.html`: Serves the SPA HTML (optional `?bench_*` query params when server benchmark mode is off).
-- `GET /styles.css`, `GET /app.js`, `GET /theme.js`: Static app assets.
+- `GET /health`, `GET /healthz`, `GET /api/health`: Returns `{"status":"UP","app":"automatest-shop-demo","version":"1.0.0"}`.
+- `GET /api/products`: Read-only 12-item catalog JSON (optional `?category=all|peripherals|displays|ergonomics`).
+- `GET /api/openapi.json`: OpenAPI 3.1.0 specification JSON.
+- `window.__automatestReset(options?)`: Deterministic client-side state reset helper exported by `theme.js` (hydrating `{ storage }` requires a page reload for frozen `app.js` repaint).
+- [locator-contract.json](locator-contract.json): Machine-checked course capstone `data-testid` compatibility manifest.
+- `GET /`, `GET /index.html`: Serves the SPA HTML (optional `?bench_*` or `?lab=` query params when server benchmark mode is off).
+- `GET /styles.css`, `GET /app.js`, `GET /theme.js`, `GET /lab.js`: Static app assets.
 - `GET /favicon.ico`, `GET /favicon.svg`: SVG favicon (`image/svg+xml`).
 - `GET /fonts/caliber-duo.css`, `GET /fonts/CaliberDisplay-{Bold,SemiBold}.woff2`, `GET /fonts/CaliberText-{Medium,Regular}.woff2`: Self-hosted fonts.
 - `GET /automatest-lockup-light.svg`, `GET /automatest-lockup-dark.svg`: Brand lockup SVGs.
@@ -34,6 +38,7 @@
 - `POST /__benchmark/reset`: Resets probe sequence counter to `0` and increments `stateEpoch`.
 - `GET /__benchmark/seed-state?preset=<empty|student-cart|student-orders|engineer-empty>`: Returns deterministic `localStorage` fixtures.
 - `GET /__benchmark/probe`, `GET /__benchmark/runtime.js`: Active only when a benchmark profile or query override is enabled (`404` when disabled).
+- `POST /__lab/retry-once`, `POST /__lab/reset`: Opt-in Wait-Lab retry/reset endpoints (`automatest_lab_mode` / `automatest_lab_session`).
 
 ## Optional Links
 

@@ -125,12 +125,16 @@ function attachErrorCollectors(page, options = {}) {
   const consoleErrors = [];
   const pageErrors = [];
   const failedRequests = [];
+  const cspViolations = [];
 
   page.on("console", (msg) => {
     if (msg.type() === "error") {
       const text = msg.text();
       if (allowRetryOnce429 && text.includes("status of 429")) {
         return;
+      }
+      if (/content security policy/i.test(text)) {
+        cspViolations.push(text);
       }
       consoleErrors.push(text);
     }
@@ -150,6 +154,7 @@ function attachErrorCollectors(page, options = {}) {
 
   return {
     assertClean(label) {
+      assert.deepStrictEqual(cspViolations, [], `${label}: unexpected CSP violations`);
       assert.deepStrictEqual(consoleErrors, [], `${label}: unexpected console errors`);
       assert.deepStrictEqual(pageErrors, [], `${label}: unexpected page errors`);
       assert.deepStrictEqual(failedRequests, [], `${label}: unexpected failed HTTP responses`);
@@ -950,6 +955,9 @@ async function runSecurityHeadersSuite(baseUrl) {
     "/lab.js",
     "/health",
     "/healthz",
+    "/api/health",
+    "/api/products",
+    "/api/openapi.json",
     "/favicon.svg",
     "/automatest-lockup-light.svg",
     "/automatest-lockup-dark.svg"
@@ -989,7 +997,9 @@ async function runSecurityHeadersSuite(baseUrl) {
 }
 
 async function auditComputedWcagContrast(page, expectedTheme, screenLabel) {
-  // Wait for any in-flight CSS color/border transitions (e.g. 140ms .nav-btn active change) to settle.
+  // Clear any resting pointer hover from a prior click before measuring resting computed colors.
+  await page.mouse.move(0, 0);
+  // Wait for any in-flight CSS color/border transitions (e.g. 140ms .nav-btn active / hover exit) to settle.
   await page.evaluate(async () => {
     if (typeof document.getAnimations !== "function") return;
     const transitions = document.getAnimations().filter(
@@ -1083,7 +1093,9 @@ async function auditComputedWcagContrast(page, expectedTheme, screenLabel) {
       ".qty-btn", ".remove-btn", ".danger-outline-btn",
       ".detail-label", ".detail-value", ".status-badge",
       ".order-row-id", ".order-row-meta", ".order-row-status", ".order-row-total",
-      ".lab-banner-title", ".lab-live-status", ".lab-reset-btn"
+      ".lab-banner-title", ".lab-live-status", ".lab-reset-btn",
+      ".shell-footer-note", ".footer-help-btn", ".modal-desc", ".modal-close-btn",
+      ".shortcut-row dt", ".shortcut-row dd", ".shortcut-row kbd"
     ];
 
     const textFailures = [];
@@ -1126,7 +1138,8 @@ async function auditComputedWcagContrast(page, expectedTheme, screenLabel) {
 
     const borderSelectors = [
       "input", "select", ".theme-toggle-btn", ".nav-btn", ".primary-btn",
-      ".add-to-cart-btn", ".qty-btn", ".remove-btn", ".danger-outline-btn", ".lab-reset-btn"
+      ".add-to-cart-btn", ".qty-btn", ".remove-btn", ".danger-outline-btn", ".lab-reset-btn",
+      ".footer-help-btn", ".modal-close-btn"
     ];
     const borderFailures = [];
     const seenBorder = new Set();
@@ -1797,6 +1810,589 @@ async function runWaitLabSuite(browser, baseUrl) {
   console.log("PASS [Suite 6 / #25]: Opt-In Wait-Lab Presets (fast default, ?lab=latency, ?lab=stale-dom, ?lab=retry-once HTTP 429, Caliber v2.1 banner, CLS <= 0.01 & Clean Reset)");
 }
 
+async function auditAccessibilityAndTouchTargets(page, label, minTouchPx = 48) {
+  const report = await page.evaluate((minPx) => {
+    function isVisible(el) {
+      const st = getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) === 0) return false;
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    }
+
+    const violations = [];
+    const seenIds = new Set();
+    for (const el of document.querySelectorAll("[id]")) {
+      if (seenIds.has(el.id)) {
+        violations.push(`duplicate-id:${el.id}`);
+      }
+      seenIds.add(el.id);
+    }
+
+    for (const img of document.querySelectorAll("img")) {
+      if (!isVisible(img)) continue;
+      if (!img.hasAttribute("alt") || img.getAttribute("alt").trim().length === 0) {
+        violations.push(`img-missing-alt:${img.src}`);
+      }
+    }
+
+    for (const ctrl of document.querySelectorAll("input, select, textarea")) {
+      if (!isVisible(ctrl)) continue;
+      const hasForLabel = ctrl.id && Boolean(document.querySelector(`label[for="${ctrl.id}"]`));
+      const hasAria = Boolean(ctrl.getAttribute("aria-label") || ctrl.getAttribute("aria-labelledby"));
+      if (!hasForLabel && !hasAria) {
+        violations.push(`unlabeled-control:${ctrl.id || ctrl.name || ctrl.tagName}`);
+      }
+    }
+
+    for (const btn of document.querySelectorAll("button")) {
+      if (!isVisible(btn)) continue;
+      const name = (btn.textContent || "").trim() || (btn.getAttribute("aria-label") || "").trim();
+      if (!name) {
+        violations.push(`unnamed-button:${btn.id || btn.className}`);
+      }
+    }
+
+    const undersizedTargets = [];
+    for (const el of document.querySelectorAll("button, input, select, a.skip-link")) {
+      if (!isVisible(el)) continue;
+      if (el.classList.contains("skip-link") && document.activeElement !== el) continue;
+      const rect = el.getBoundingClientRect();
+      if (rect.height < minPx - 0.5 || rect.width < minPx - 0.5) {
+        undersizedTargets.push({
+          id: el.id || el.getAttribute("data-testid") || el.className,
+          width: Number(rect.width.toFixed(1)),
+          height: Number(rect.height.toFixed(1))
+        });
+      }
+    }
+
+    return { violations, undersizedTargets };
+  }, minTouchPx);
+
+  assert.deepStrictEqual(report.violations, [], `${label}: accessibility violations detected: ${JSON.stringify(report.violations)}`);
+  assert.deepStrictEqual(
+    report.undersizedTargets,
+    [],
+    `${label}: interactive controls below ${minTouchPx}px touch target: ${JSON.stringify(report.undersizedTargets)}`
+  );
+}
+
+async function tabUntilFocused(page, targetId, maxTabs = 60, label = "", key = "Tab") {
+  for (let i = 0; i < maxTabs; i++) {
+    const active = await page.evaluate(() => {
+      const el = document.activeElement;
+      if (!el) return null;
+      const st = getComputedStyle(el);
+      return {
+        id: el.id || "",
+        testId: el.getAttribute("data-testid") || "",
+        matchesFocusVisible: el.matches(":focus-visible"),
+        outlineStyle: st.outlineStyle,
+        outlineWidth: parseFloat(st.outlineWidth),
+        outlineColor: st.outlineColor
+      };
+    });
+    if (active && (active.id === targetId || active.testId === targetId)) {
+      assert.ok(active.matchesFocusVisible, `${label}: ${targetId} must match :focus-visible`);
+      assert.ok(
+        active.outlineStyle !== "none" && active.outlineWidth >= 2,
+        `${label}: ${targetId} must render visible >= 2px :focus-visible outline (${JSON.stringify(active)})`
+      );
+      return active;
+    }
+    await page.keyboard.press(key);
+  }
+  throw new Error(`${label}: failed to reach ${targetId} via keyboard ${key} within ${maxTabs} presses`);
+}
+
+async function runKeyboardOnlyWcagSuite(browser, baseUrl) {
+  for (const colorScheme of ["dark", "light"]) {
+    const context = await browser.newContext({
+      viewport: { width: 1440, height: 900 },
+      colorScheme
+    });
+    await context.addInitScript(() => {
+      window.__cspEvents = [];
+      document.addEventListener("securitypolicyviolation", (ev) => {
+        window.__cspEvents.push({ blockedURI: ev.blockedURI, violatedDirective: ev.violatedDirective });
+      });
+    });
+    const page = await context.newPage();
+    const collector = attachErrorCollectors(page);
+    const label = `keyboard-${colorScheme}`;
+
+    try {
+      await page.goto(baseUrl, { waitUntil: "networkidle" });
+      await auditAccessibilityAndTouchTargets(page, `${label} login`);
+
+      // First Tab reveals skip-to-content link with visible focus outline
+      await page.keyboard.press("Tab");
+      const skipState = await page.evaluate(() => {
+        const el = document.activeElement;
+        const st = getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
+        return {
+          id: el.id,
+          visible: rect.top >= 0 && rect.height >= 48,
+          matchesFocusVisible: el.matches(":focus-visible"),
+          outlineWidth: parseFloat(st.outlineWidth),
+          outlineStyle: st.outlineStyle
+        };
+      });
+      assert.strictEqual(skipState.id, "skip-to-content", `${label}: first Tab stop must be skip-to-content`);
+      assert.ok(skipState.visible, `${label}: skip-to-content must move onscreen with >= 48px height when focused`);
+      assert.ok(skipState.matchesFocusVisible && skipState.outlineStyle !== "none" && skipState.outlineWidth >= 2);
+      // Exercise skip-link activation via Enter -> moves focus to active main landmark (#login-view)
+      await page.keyboard.press("Enter");
+      assert.strictEqual(
+        await page.evaluate(() => document.activeElement && document.activeElement.id),
+        "login-view",
+        `${label}: pressing Enter on skip-to-content must focus #login-view`
+      );
+
+      // Pure keyboard login (ZERO mouse clicks / ZERO page.fill)
+      await tabUntilFocused(page, "username", 10, label);
+      await page.keyboard.type(DEMO_STUDENT_EMAIL);
+      await tabUntilFocused(page, "password", 5, label);
+      await page.keyboard.type(DEMO_STUDENT_PASS);
+      await tabUntilFocused(page, "login-btn", 5, label);
+      await page.keyboard.press("Enter");
+      await page.waitForSelector("#app-shell:not(.hidden)");
+      await auditAccessibilityAndTouchTargets(page, `${label} catalog`);
+
+      // Keyboard search & category filter + restore all
+      await tabUntilFocused(page, "search-input", 20, label);
+      await page.keyboard.type("keyboard");
+      assert.strictEqual(await page.locator(".product-card").count(), 1, `${label}: keyboard search must filter to 1 card`);
+      await page.keyboard.press("Control+A");
+      await page.keyboard.press("Backspace");
+      assert.strictEqual(await page.locator(".product-card").count(), 12, `${label}: clearing search must restore 12 cards`);
+
+      await tabUntilFocused(page, "category-filter", 5, label);
+      await page.keyboard.press("ArrowDown");
+      const filteredCount = await page.locator(".product-card").count();
+      assert.ok(filteredCount > 0 && filteredCount < 12, `${label}: keyboard category change must filter catalog (${filteredCount})`);
+      await page.keyboard.press("ArrowUp");
+      assert.strictEqual(await page.locator(".product-card").count(), 12);
+
+      // Add item via Enter and second item via Space
+      await tabUntilFocused(page, "add-mechanical-keyboard", 10, label);
+      await page.keyboard.press("Enter");
+      assert.strictEqual((await page.textContent("#cart-badge")).trim(), "1");
+      await tabUntilFocused(page, "add-wireless-mouse", 5, label);
+      await page.keyboard.press("Space");
+      assert.strictEqual((await page.textContent("#cart-badge")).trim(), "2");
+
+      // Keyboard open modal -> focus moves into modal -> Tab trapped -> Escape closes & restores focus
+      await tabUntilFocused(page, "keyboard-help-btn", 30, label);
+      await page.keyboard.press("Enter");
+      await page.waitForSelector("#a11y-modal:not(.hidden)");
+      assert.strictEqual(
+        await page.evaluate(() => document.activeElement && document.activeElement.id),
+        "a11y-modal-close",
+        `${label}: opening modal must focus #a11y-modal-close`
+      );
+      await auditAccessibilityAndTouchTargets(page, `${label} modal`);
+      await auditComputedWcagContrast(page, colorScheme, `${label}-modal`);
+      assert.strictEqual(
+        await page.evaluate(() => document.getElementById("app-shell").hasAttribute("inert")),
+        true,
+        `${label}: #app-shell must be inert while modal is open`
+      );
+      // Verify both Tab and Shift+Tab remain trapped inside modal, even if focus blurs outside
+      await page.keyboard.press("Tab");
+      assert.strictEqual(
+        await page.evaluate(() => document.getElementById("a11y-modal").contains(document.activeElement)),
+        true,
+        `${label}: Tab must stay trapped inside modal`
+      );
+      await page.keyboard.press("Shift+Tab");
+      assert.strictEqual(
+        await page.evaluate(() => document.getElementById("a11y-modal").contains(document.activeElement)),
+        true,
+        `${label}: Shift+Tab must stay trapped inside modal`
+      );
+      await page.evaluate(() => {
+        if (document.activeElement && typeof document.activeElement.blur === "function") {
+          document.activeElement.blur();
+        }
+      });
+      await page.keyboard.press("Tab");
+      assert.strictEqual(
+        await page.evaluate(() => document.getElementById("a11y-modal").contains(document.activeElement)),
+        true,
+        `${label}: Tab from blurred/outside state must pull focus back inside modal`
+      );
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("#a11y-modal", { state: "hidden" });
+      assert.strictEqual(
+        await page.evaluate(() => document.getElementById("app-shell").hasAttribute("inert")),
+        false,
+        `${label}: #app-shell inert must be cleared when modal closes`
+      );
+      assert.strictEqual(
+        await page.evaluate(() => document.activeElement && document.activeElement.id),
+        "keyboard-help-btn",
+        `${label}: Escape close must restore focus to #keyboard-help-btn`
+      );
+
+      // Keyboard navigate backward via pure Shift+Tab to Cart -> increment qty -> Confirm Order via Space -> View Orders History via Enter
+      await tabUntilFocused(page, "nav-cart", 30, label, "Shift+Tab");
+      await page.keyboard.press("Enter");
+      await page.waitForSelector("#cart-section:not(.hidden)");
+      await auditAccessibilityAndTouchTargets(page, `${label} cart`);
+
+      await tabUntilFocused(page, "qty-inc-mechanical-keyboard", 20, label);
+      await page.keyboard.press("Enter");
+      assert.strictEqual((await page.textContent('[data-testid="cart-qty-mechanical-keyboard"]')).trim(), "2");
+      assert.strictEqual((await page.textContent("#cart-total")).trim(), "$387.00");
+
+      await tabUntilFocused(page, "place-order-btn", 25, label);
+      await page.keyboard.press("Space");
+      await page.waitForSelector("#order-confirmation:not(.hidden)");
+      const orderId = (await page.textContent("#order-id")).trim();
+      assert.match(orderId, /^ORD-[A-Z2-9]{8}$/);
+      assert.strictEqual((await page.textContent("#order-total")).trim(), "$387.00");
+
+      // Verify saved state in localStorage
+      const saved = await page.evaluate(() => ({
+        user: JSON.parse(localStorage.getItem("automatest_user") || "null"),
+        cart: JSON.parse(localStorage.getItem("automatest_cart") || "[]"),
+        orders: JSON.parse(localStorage.getItem("automatest_orders") || "[]")
+      }));
+      assert.strictEqual(saved.user.email, DEMO_STUDENT_EMAIL);
+      assert.strictEqual(saved.cart.length, 0);
+      assert.strictEqual(saved.orders.length, 1);
+      assert.strictEqual(saved.orders[0].orderId, orderId);
+      assert.strictEqual(saved.orders[0].total, "$387.00");
+
+      await tabUntilFocused(page, "view-orders-btn", 20, label);
+      await page.keyboard.press("Enter");
+      await page.waitForSelector("#orders-section:not(.hidden)");
+      await auditAccessibilityAndTouchTargets(page, `${label} orders`);
+      assert.strictEqual((await page.locator('[data-testid="order-row-id"]').first().textContent()).trim(), orderId);
+
+      const cspEvents = await page.evaluate(() => window.__cspEvents || []);
+      assert.deepStrictEqual(cspEvents, [], `${label}: unexpected browser securitypolicyviolation events`);
+      collector.assertClean(`Keyboard-Only WCAG 2.2 [${colorScheme}]`);
+    } finally {
+      await context.close();
+    }
+  }
+
+  console.log("PASS [Suite 7 / #26]: 100% Keyboard-Only WCAG 2.2 Storefront Journey (Light & Dark, Skip Link, :focus-visible, Escape Modal Trap, >= 48px Targets, 0 Violations)");
+}
+
+async function runMobile390ResponsiveSuite(browser, baseUrl) {
+  for (const colorScheme of ["dark", "light"]) {
+    const context = await browser.newContext({
+      viewport: { width: 390, height: 844 },
+      colorScheme
+    });
+    await installClsObserver(context);
+    const page = await context.newPage();
+    const collector = attachErrorCollectors(page);
+    const label = `mobile-390x844-${colorScheme}`;
+
+    try {
+      await page.goto(baseUrl, { waitUntil: "networkidle" });
+      await assertNoHorizontalOverflow(page, `${label} login`);
+      await auditAccessibilityAndTouchTargets(page, `${label} login`);
+      await auditComputedWcagContrast(page, colorScheme, `${label}-login`);
+
+      // Negative login error fits cleanly with 0px overflow
+      await page.click("#login-btn");
+      await page.waitForSelector("#login-error:not(.hidden)");
+      await assertNoHorizontalOverflow(page, `${label} login-error`);
+
+      // Login -> Catalog
+      await loginAs(page, DEMO_STUDENT_EMAIL, DEMO_STUDENT_PASS);
+      await assertNoHorizontalOverflow(page, `${label} catalog`);
+      await auditAccessibilityAndTouchTargets(page, `${label} catalog`);
+      await auditComputedWcagContrast(page, colorScheme, `${label}-catalog`);
+
+      // Filter & Search
+      await page.selectOption("#category-filter", "peripherals");
+      assert.strictEqual(await page.locator(".product-card").count(), 5);
+      await page.selectOption("#category-filter", "all");
+      await assertNoHorizontalOverflow(page, `${label} catalog-filtered`);
+
+      // Shortcuts modal on 390x844
+      await page.click("#keyboard-help-btn");
+      await page.waitForSelector("#a11y-modal:not(.hidden)");
+      await assertNoHorizontalOverflow(page, `${label} modal`);
+      await auditAccessibilityAndTouchTargets(page, `${label} modal`);
+      await page.keyboard.press("Escape");
+      await page.waitForSelector("#a11y-modal", { state: "hidden" });
+
+      // Add items -> Cart
+      await page.click("#add-mechanical-keyboard");
+      await page.click("#add-laptop-stand");
+      await page.click("#nav-cart");
+      await page.waitForSelector("#cart-section:not(.hidden)");
+      await assertNoHorizontalOverflow(page, `${label} cart`);
+      await auditAccessibilityAndTouchTargets(page, `${label} cart`);
+      await auditComputedWcagContrast(page, colorScheme, `${label}-cart`);
+
+      // Qty increment & checkout
+      await page.click('[data-testid="qty-inc-laptop-stand"]');
+      assert.strictEqual((await page.textContent("#cart-total")).trim(), "$267.00");
+      await page.click("#place-order-btn");
+      await page.waitForSelector("#order-confirmation:not(.hidden)");
+      await assertNoHorizontalOverflow(page, `${label} confirmation`);
+      await auditAccessibilityAndTouchTargets(page, `${label} confirmation`);
+      await auditComputedWcagContrast(page, colorScheme, `${label}-confirmation`);
+
+      // Orders history & reload durability
+      const orderId = (await page.textContent("#order-id")).trim();
+      await page.click("#view-orders-btn");
+      await page.waitForSelector("#orders-section:not(.hidden)");
+      await assertNoHorizontalOverflow(page, `${label} orders`);
+      await auditAccessibilityAndTouchTargets(page, `${label} orders`);
+      await auditComputedWcagContrast(page, colorScheme, `${label}-orders`);
+
+      await page.reload({ waitUntil: "networkidle" });
+      await page.click("#nav-orders");
+      assert.strictEqual((await page.locator('[data-testid="order-row-id"]').first().textContent()).trim(), orderId);
+      await assertNoHorizontalOverflow(page, `${label} orders-reloaded`);
+
+      await assertZeroBannedHexes(page, label);
+      await assertClsWithinBudget(page, label, 0.01);
+      collector.assertClean(`Mobile 390x844 [${colorScheme}]`);
+    } finally {
+      await context.close();
+    }
+  }
+
+  console.log("PASS [Suite 8 / #26]: Mobile 390x844 Responsive Storefront E2E (Light & Dark, 0px Overflow, >= 48px Targets, WCAG 2.2 AA, CLS <= 0.01)");
+}
+
+async function runApiAndLocatorContractSuite(browser, baseUrl) {
+  // 1. /api/health, /api/products, /api/openapi.json real HTTP verification
+  const healthRes = await fetch(`${baseUrl}/api/health`);
+  assert.strictEqual(healthRes.status, 200);
+  const healthBody = await healthRes.json();
+  assert.deepStrictEqual(healthBody, { status: "UP", app: "automatest-shop-demo", version: "1.0.0" });
+
+  const productsRes = await fetch(`${baseUrl}/api/products`);
+  assert.strictEqual(productsRes.status, 200);
+  const productsBody = await productsRes.json();
+  assert.strictEqual(productsBody.count, 12);
+  assert.strictEqual(productsBody.currency, "USD");
+  assert.strictEqual(productsBody.products.length, 12);
+
+  const displaysRes = await fetch(`${baseUrl}/api/products?category=displays`);
+  assert.strictEqual(displaysRes.status, 200);
+  const displaysBody = await displaysRes.json();
+  assert.strictEqual(displaysBody.count, 3);
+  assert.ok(displaysBody.products.every((p) => p.category === "displays"));
+
+  const badCatRes = await fetch(`${baseUrl}/api/products?category=invalid`);
+  assert.strictEqual(badCatRes.status, 400);
+  const badCatBody = await badCatRes.json();
+  assert.strictEqual(typeof badCatBody.error, "string");
+  assert.ok(badCatBody.error.includes("Invalid category"), `Expected ErrorResponse JSON, got ${JSON.stringify(badCatBody)}`);
+
+  const openApiRes = await fetch(`${baseUrl}/api/openapi.json`);
+  assert.strictEqual(openApiRes.status, 200);
+  const openApi = await openApiRes.json();
+  assert.strictEqual(openApi.openapi, "3.1.0");
+  assert.ok(openApi.info && openApi.info.title && openApi.info.version);
+  for (const documentedPath of Object.keys(openApi.paths)) {
+    assert.ok(openApi.paths[documentedPath].get, `OpenAPI path ${documentedPath} must document GET`);
+    const probe = await fetch(`${baseUrl}${documentedPath}`);
+    assert.strictEqual(probe.status, 200, `Documented OpenAPI GET ${documentedPath} must return 200`);
+    const parsed = await probe.json();
+    assert.ok(parsed && typeof parsed === "object", `Documented OpenAPI GET ${documentedPath} must return JSON`);
+  }
+
+  // 2. Load machine-checked locator-contract.json
+  const contractPath = path.resolve(REPO_ROOT, "locator-contract.json");
+  assert.ok(fs.existsSync(contractPath), `Missing ${contractPath}`);
+  const contract = JSON.parse(fs.readFileSync(contractPath, "utf8"));
+  assert.strictEqual(contract.schema, "automatest-shop-demo.locator-contract/v1");
+  assert.strictEqual(contract.tagProtectionRulesetId, 30525109);
+  assert.deepStrictEqual(contract.localStorageKeys, ["automatest_user", "automatest_cart", "automatest_orders"]);
+  assert.strictEqual(contract.productSlugs.length, 12);
+
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  const collector = attachErrorCollectors(page);
+
+  async function assertViewLocatorsVisible(viewKey) {
+    const entries = contract.views[viewKey];
+    assert.ok(Array.isArray(entries) && entries.length > 0, `Missing locator-contract view: ${viewKey}`);
+    for (const entry of entries) {
+      const byTestId = page.locator(`[data-testid="${entry.testId}"]`);
+      assert.strictEqual(await byTestId.count(), 1, `locator-contract [${viewKey}]: expected 1 [data-testid="${entry.testId}"]`);
+      assert.ok(await byTestId.isVisible(), `locator-contract [${viewKey}]: [data-testid="${entry.testId}"] must be visible`);
+      if (entry.id) {
+        const byId = page.locator(`#${entry.id}`);
+        assert.strictEqual(await byId.count(), 1, `locator-contract [${viewKey}]: expected 1 #${entry.id}`);
+        assert.ok(await byId.isVisible(), `locator-contract [${viewKey}]: #${entry.id} must be visible`);
+      }
+    }
+  }
+
+  try {
+    await page.goto(baseUrl, { waitUntil: "networkidle" });
+
+    // Global markers attached in DOM
+    for (const entry of contract.views.global) {
+      assert.strictEqual(await page.locator(`[data-testid="${entry.testId}"]`).count(), 1);
+      if (entry.id) {
+        assert.strictEqual(await page.locator(`#${entry.id}`).count(), 1);
+      }
+    }
+
+    // Login & Login Error views
+    await assertViewLocatorsVisible("login");
+    await page.click("#login-btn");
+    await page.waitForSelector("#login-error:not(.hidden)");
+    await assertViewLocatorsVisible("loginError");
+
+    // Login -> Navigation + Products + API-to-DOM exact catalog parity
+    await loginAs(page, DEMO_STUDENT_EMAIL, DEMO_STUDENT_PASS);
+    await assertViewLocatorsVisible("navigation");
+    await assertViewLocatorsVisible("products");
+
+    const domProducts = await page.evaluate(() => {
+      return [...document.querySelectorAll(".product-card")].map((card) => ({
+        slug: card.getAttribute("data-slug"),
+        title: card.querySelector(".product-title").textContent.trim(),
+        formattedPrice: card.querySelector(".product-price").textContent.trim(),
+        category: card.querySelector(".category-badge").textContent.trim().toLowerCase(),
+        sku: card.querySelector(".sku-code").textContent.trim(),
+        description: card.querySelector(".product-desc").textContent.trim()
+      }));
+    });
+    assert.strictEqual(domProducts.length, productsBody.products.length, "/api/products count must match rendered DOM catalog");
+    for (let i = 0; i < productsBody.products.length; i++) {
+      const apiItem = productsBody.products[i];
+      const domItem = domProducts[i];
+      assert.strictEqual(domItem.slug, apiItem.slug, `Catalog slug mismatch at index ${i}`);
+      assert.strictEqual(domItem.title, apiItem.title, `Catalog title mismatch for ${apiItem.slug}`);
+      assert.strictEqual(domItem.formattedPrice, apiItem.formattedPrice, `Catalog price mismatch for ${apiItem.slug}`);
+      assert.strictEqual(domItem.category, apiItem.category, `Catalog category mismatch for ${apiItem.slug}`);
+      assert.strictEqual(domItem.sku, apiItem.sku, `Catalog SKU mismatch for ${apiItem.slug}`);
+      assert.strictEqual(domItem.description, apiItem.description, `Catalog description mismatch for ${apiItem.slug}`);
+    }
+
+    // 100% of dynamic productCard templates resolve visibly for all 12 slugs
+    for (const slug of contract.productSlugs) {
+      for (const tmpl of contract.dynamicTemplates.productCard) {
+        const tid = tmpl.replace("{slug}", slug);
+        const loc = page.locator(`[data-testid="${tid}"]`);
+        assert.strictEqual(await loc.count(), 1, `Missing dynamic product locator [data-testid="${tid}"]`);
+        assert.ok(await loc.isVisible(), `Dynamic product locator not visible: [data-testid="${tid}"]`);
+      }
+      assert.ok(await page.locator(`#add-${slug}`).isVisible(), `Missing legacy course locator #add-${slug}`);
+    }
+
+    // Shortcuts modal locators + backdrop click dismissal
+    await page.click("#keyboard-help-btn");
+    await page.waitForSelector("#a11y-modal:not(.hidden)");
+    await assertViewLocatorsVisible("a11yModal");
+    await page.mouse.click(10, 10);
+    await page.waitForSelector("#a11y-modal", { state: "hidden" });
+
+    // Empty cart & Empty orders locators
+    await page.click("#nav-cart");
+    await page.waitForSelector("#cart-section:not(.hidden)");
+    await assertViewLocatorsVisible("cartEmpty");
+
+    await page.click("#nav-orders");
+    await page.waitForSelector("#orders-section:not(.hidden)");
+    await assertViewLocatorsVisible("ordersEmpty");
+
+    // Populated cart & dynamic cartItem templates
+    await page.click("#nav-products");
+    await page.click("#add-mechanical-keyboard");
+    await page.click("#add-ergonomic-footrest");
+    await page.click("#nav-cart");
+    await page.waitForSelector("#cart-section:not(.hidden)");
+    await assertViewLocatorsVisible("cartPopulated");
+    for (const slug of ["mechanical-keyboard", "ergonomic-footrest"]) {
+      for (const tmpl of contract.dynamicTemplates.cartItem) {
+        const tid = tmpl.replace("{slug}", slug);
+        assert.ok(await page.locator(`[data-testid="${tid}"]`).isVisible(), `Dynamic cart locator not visible: [data-testid="${tid}"]`);
+      }
+    }
+
+    // Order Confirmation & Populated Orders + dynamic orderRow templates
+    await page.click("#place-order-btn");
+    await page.waitForSelector("#order-confirmation:not(.hidden)");
+    await assertViewLocatorsVisible("confirmation");
+
+    await page.click("#view-orders-btn");
+    await page.waitForSelector("#orders-section:not(.hidden)");
+    await assertViewLocatorsVisible("ordersPopulated");
+    for (const tid of contract.dynamicTemplates.orderRow) {
+      assert.ok(await page.locator(`[data-testid="${tid}"]`).first().isVisible(), `Dynamic order locator not visible: [data-testid="${tid}"]`);
+    }
+
+    // 3. Deterministic window.__automatestReset() verification (reset + hydrate)
+    const resetReceipt = await page.evaluate(() => window.__automatestReset());
+    assert.strictEqual(resetReceipt.ok, true);
+    assert.strictEqual(resetReceipt.authenticated, false);
+    assert.ok(resetReceipt.clearedKeys.includes("automatest_user"));
+    assert.ok(resetReceipt.clearedKeys.includes("automatest_cart"));
+    assert.ok(resetReceipt.clearedKeys.includes("automatest_orders"));
+    await page.waitForSelector("#login-view:not(.hidden)");
+    assert.strictEqual(await page.evaluate(() => localStorage.getItem("automatest_user")), null);
+    assert.strictEqual(await page.evaluate(() => localStorage.getItem("automatest_cart")), null);
+    assert.strictEqual(await page.evaluate(() => localStorage.getItem("automatest_orders")), null);
+
+    // Hydrate deterministic state via window.__automatestReset({ storage })
+    const seedRes = await fetch(`${baseUrl}/__benchmark/seed-state?preset=student-orders`);
+    assert.strictEqual(seedRes.status, 200);
+    const seedJson = await seedRes.json();
+    const hydrateReceipt = await page.evaluate((storage) => window.__automatestReset({ storage }), seedJson.storage);
+    assert.strictEqual(hydrateReceipt.ok, true);
+    assert.strictEqual(hydrateReceipt.authenticated, true);
+    assert.strictEqual(hydrateReceipt.reloadRequired, true);
+    await page.reload({ waitUntil: "networkidle" });
+    await page.waitForSelector("#app-shell:not(.hidden)");
+    await page.click("#nav-orders");
+    assert.strictEqual((await page.locator('[data-testid="order-row-id"]').first().textContent()).trim(), "ORD-DEMO0001");
+
+    // Verify invalid/circular storage fails cleanly without throwing & malformed user reports authenticated: false
+    const circularReceipt = await page.evaluate(() => {
+      const cyc = {};
+      cyc.self = cyc;
+      return window.__automatestReset({ storage: { automatest_user: cyc } });
+    });
+    assert.strictEqual(circularReceipt.ok, false);
+    assert.strictEqual(typeof circularReceipt.error, "string");
+
+    const malformedUserReceipt = await page.evaluate(() =>
+      window.__automatestReset({ storage: { automatest_user: {} } })
+    );
+    assert.strictEqual(malformedUserReceipt.ok, true);
+    assert.strictEqual(malformedUserReceipt.authenticated, false);
+
+    // Verify resetTheme: true clears explicit automatest_theme override and Wait-Lab reset works cleanly
+    await page.goto(`${baseUrl}/?lab=latency`, { waitUntil: "networkidle" });
+    await page.click("#theme-toggle-login");
+    assert.ok(await page.evaluate(() => Boolean(localStorage.getItem("automatest_theme"))));
+    const fullResetReceipt = await page.evaluate(() => window.__automatestReset({ resetTheme: true }));
+    assert.strictEqual(fullResetReceipt.ok, true);
+    assert.strictEqual(fullResetReceipt.authenticated, false);
+    assert.strictEqual(fullResetReceipt.reloadRequired, false);
+    assert.ok(fullResetReceipt.clearedKeys.includes("automatest_theme"));
+    assert.strictEqual(await page.evaluate(() => localStorage.getItem("automatest_theme")), null);
+    assert.strictEqual(await page.evaluate(() => localStorage.getItem("automatest_lab_mode")), null);
+    assert.strictEqual(await page.evaluate(() => document.documentElement.dataset.labMode ?? null), null);
+    await page.waitForSelector("#login-view:not(.hidden)");
+
+    collector.assertClean("API, OpenAPI, __automatestReset & Capstone Locator Contract Suite");
+  } finally {
+    await context.close();
+  }
+
+  console.log("PASS [Suite 9 / #28]: /api/{health,products,openapi.json}, window.__automatestReset(), & 100% Capstone locator-contract.json Gate");
+}
+
 async function main() {
   const executablePath = process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH || undefined;
   const externalBaseUrl = (process.env.SHOP_BASE_URL || "").trim().replace(/\/+$/, "");
@@ -1810,6 +2406,9 @@ async function main() {
     await runThemeToggleAndContrastSuite(browser, baseUrl);
     await runFullJourneySuite(browser, baseUrl);
     await runWaitLabSuite(browser, baseUrl);
+    await runKeyboardOnlyWcagSuite(browser, baseUrl);
+    await runMobile390ResponsiveSuite(browser, baseUrl);
+    await runApiAndLocatorContractSuite(browser, baseUrl);
     if (!externalBaseUrl) {
       await runBenchmarkDeterminismSuite(browser, baseUrl);
     }

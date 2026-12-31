@@ -22,22 +22,25 @@ See also [README.md](README.md), [llms.txt](llms.txt), and [Automatest Docs Port
 
 ## Verified HTTP Routes (`ShopDemoServer.java`)
 
-- `GET /health`, `GET /healthz` → `200 application/json; charset=utf-8`
+- `GET /health`, `GET /healthz`, `GET /api/health` → `200 application/json; charset=utf-8`
   ```json
   {"status":"UP","app":"automatest-shop-demo","version":"1.0.0"}
   ```
-- `GET /`, `GET /index.html` → `200 text/html; charset=utf-8` (`400` on invalid `bench_*` query params, `409` if server benchmark mode is locked)
+- `GET /api/products` (optional `?category=all|peripherals|displays|ergonomics`) → `200 application/json; charset=utf-8` (`400` on invalid category)
+- `GET /api/openapi.json` → `200 application/json; charset=utf-8` (OpenAPI 3.1.0 specification)
+- `GET /`, `GET /index.html` → `200 text/html; charset=utf-8` (`400` on invalid `bench_*` or `lab` query params, `409` if server benchmark mode is locked)
 - `GET /styles.css`, `GET /fonts/caliber-duo.css` → `text/css; charset=utf-8`
-- `GET /app.js`, `GET /theme.js` → `application/javascript; charset=utf-8`
+- `GET /app.js`, `GET /theme.js`, `GET /lab.js` → `application/javascript; charset=utf-8` (`theme.js` exposes `window.__automatestReset(options?)`; hydrating `{ storage }` writes `localStorage` and sets `reloadRequired: true` for frozen `app.js` repaint)
 - `GET /favicon.ico`, `GET /favicon.svg`, `GET /automatest-lockup-light.svg`, `GET /automatest-lockup-dark.svg` → `image/svg+xml; charset=utf-8`
 - `GET /fonts/CaliberDisplay-Bold.woff2`, `GET /fonts/CaliberDisplay-SemiBold.woff2`, `GET /fonts/CaliberText-Medium.woff2`, `GET /fonts/CaliberText-Regular.woff2` → `font/woff2`
 - `GET /__benchmark/ready` → `{"ready":true,"stateEpoch":<n>}`
-- `POST /__benchmark/reset` → `{"reset":true,"stateEpoch":<n>,"seq":0}` (non-POST returns `405`)
+- `POST /__benchmark/reset` → `{"reset":true,"stateEpoch":<n>,"seq":0}` (non-POST returns `405` with `Allow: POST`)
 - `GET /__benchmark/seed-state?preset=<name>` → `empty` | `student-cart` | `student-orders` | `engineer-empty` (`400` on unknown preset)
 - `GET /__benchmark/probe`, `GET /__benchmark/runtime.js` → `404` when benchmark mode is disabled
-- Unknown `GET`/`HEAD` path → `404`; non-`GET`/`HEAD` (except `POST /__benchmark/reset`) → `405`.
+- `POST /__lab/retry-once`, `POST /__lab/reset` → Wait-Lab opt-in endpoints (`409` when server benchmark mode is locked; non-POST returns `405` with `Allow: POST`)
+- Unknown `GET`/`HEAD` path → `404`; non-`GET`/`HEAD` (except `POST /__benchmark/reset`, `POST /__lab/retry-once`, `POST /__lab/reset`) → `405` with `Allow: GET, HEAD`.
 
-## Verified `localStorage` Keys
+## Verified `localStorage` & `sessionStorage` Keys
 
 | Key | Source | Value |
 | --- | --- | --- |
@@ -45,6 +48,8 @@ See also [README.md](README.md), [llms.txt](llms.txt), and [Automatest Docs Port
 | `automatest_cart` | `app.js` | `[{"slug","title","price","qty"}]` (cleared on `#place-order-btn`) |
 | `automatest_orders` | `app.js` | `[{"orderId","status","total","customerName","address","city","country","items","createdAt"}]` (cleared on `#clear-orders-btn`) |
 | `automatest_theme` | `theme.js` | `"light"` or `"dark"` (defaults to `prefers-color-scheme`) |
+| `automatest_lab_mode` | `lab.js` | `"latency"` \| `"stale-dom"` \| `"retry-once"` (`localStorage`, opt-in Wait-Lab) |
+| `automatest_lab_session` | `lab.js` | Wait-Lab retry-once session token (`sessionStorage`, cleared on reset) |
 
 ## Verified Test Credentials (`app.js`)
 
@@ -62,6 +67,7 @@ Static (`src/main/resources/static/index.html`):
 - Cart & Checkout: `#cart-section` (`data-testid="cart-section"`), `#empty-cart-msg` (`data-testid="empty-cart-msg"`), `#cart-items` (`data-testid="cart-items"`), `#cart-total` (`data-testid="cart-total"`), `#shipping-panel`, `#full-name` (`name="fullName"`, `data-testid="shipping-name"`), `#street-address` (`name="streetAddress"`, `data-testid="shipping-address"`), `#city` (`name="city"`, `data-testid="shipping-city"`), `#country` (`name="country"`, `data-testid="shipping-country"`), `#place-order-btn` (`data-testid="place-order-btn"`)
 - Confirmation: `#order-confirmation` (`data-testid="order-confirmation"`), `#confirmation-heading` (`data-testid="confirmation-heading"`), `#order-id` (`data-testid="order-id"`), `#order-status` (`data-testid="order-status"`), `#order-total` (`data-testid="order-total"`), `#view-orders-btn` (`data-testid="view-orders-btn"`)
 - Orders: `#orders-section` (`data-testid="orders-section"`), `#no-orders-msg` (`data-testid="no-orders-msg"`), `#orders-list` (`data-testid="orders-list"`), `#clear-orders-btn` (`data-testid="clear-orders-btn"`)
+- Global & Accessibility: `#skip-to-content` (`data-testid="skip-to-content"`), `#shop-live-status` (`data-testid="shop-live-status"`), `#keyboard-help-btn` (`data-testid="keyboard-help-btn"`), `#a11y-modal` (`data-testid="a11y-modal"`), `#a11y-modal-close` (`data-testid="a11y-modal-close"`). All course capstone locators are pinned in `locator-contract.json`.
 
 Dynamic (`src/main/resources/static/app.js`):
 

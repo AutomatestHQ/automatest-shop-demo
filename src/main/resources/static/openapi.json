@@ -1,0 +1,269 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Automatest Demo Shop API",
+    "version": "1.0.0",
+    "summary": "Zero-dependency read-only health and catalog API for hybrid API+UI automation lessons.",
+    "description": "Deterministic HTTP endpoints exposed alongside the localStorage-backed Automatest Demo Shop storefront. Client state resets are performed via window.__automatestReset(); hydrating { storage } requires a page reload/navigation for frozen app.js to repaint from localStorage. Non-GET/HEAD requests to read-only endpoints return HTTP 405 with Allow: GET, HEAD.",
+    "license": {
+      "name": "MIT",
+      "identifier": "MIT"
+    }
+  },
+  "servers": [
+    {
+      "url": "/",
+      "description": "Current Demo Shop origin"
+    }
+  ],
+  "paths": {
+    "/api/health": {
+      "get": {
+        "operationId": "getApiHealth",
+        "summary": "Service health status",
+        "responses": {
+          "200": {
+            "description": "Storefront server is healthy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed (Allow: GET, HEAD)",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/health": {
+      "get": {
+        "operationId": "getHealth",
+        "summary": "Legacy service health alias",
+        "responses": {
+          "200": {
+            "description": "Storefront server is healthy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/healthz": {
+      "get": {
+        "operationId": "getHealthz",
+        "summary": "Container liveness probe endpoint",
+        "responses": {
+          "200": {
+            "description": "Storefront server is healthy",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/products": {
+      "get": {
+        "operationId": "listProducts",
+        "summary": "List deterministic storefront catalog products",
+        "parameters": [
+          {
+            "name": "category",
+            "in": "query",
+            "required": false,
+            "description": "Optional category filter matching the storefront category select options.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "all",
+                "peripherals",
+                "displays",
+                "ergonomics"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Deterministic read-only product catalog",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProductCatalogResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid or duplicate category query parameter",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed (Allow: GET, HEAD)",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/openapi.json": {
+      "get": {
+        "operationId": "getOpenApiSpec",
+        "summary": "OpenAPI 3.1 specification document",
+        "responses": {
+          "200": {
+            "description": "OpenAPI 3.1 JSON document",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object"
+                }
+              }
+            }
+          },
+          "405": {
+            "description": "Method not allowed (Allow: GET, HEAD)",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "HealthResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "app",
+          "version"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "const": "UP"
+          },
+          "app": {
+            "type": "string",
+            "const": "automatest-shop-demo"
+          },
+          "version": {
+            "type": "string",
+            "const": "1.0.0"
+          }
+        }
+      },
+      "Product": {
+        "type": "object",
+        "required": [
+          "slug",
+          "title",
+          "price",
+          "formattedPrice",
+          "category",
+          "sku",
+          "description"
+        ],
+        "properties": {
+          "slug": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "price": {
+            "type": "number"
+          },
+          "formattedPrice": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "peripherals",
+              "displays",
+              "ergonomics"
+            ]
+          },
+          "sku": {
+            "type": "string"
+          },
+          "description": {
+            "type": "string"
+          }
+        }
+      },
+      "ProductCatalogResponse": {
+        "type": "object",
+        "required": [
+          "count",
+          "currency",
+          "products"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "currency": {
+            "type": "string",
+            "const": "USD"
+          },
+          "products": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Product"
+            }
+          }
+        }
+      },
+      "ErrorResponse": {
+        "type": "object",
+        "required": [
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  }
+}

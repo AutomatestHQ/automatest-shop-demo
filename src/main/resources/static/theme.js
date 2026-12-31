@@ -2,10 +2,17 @@
   "use strict";
 
   var STORAGE_KEY = "automatest_theme";
+  var RESET_STORAGE_KEYS = [
+    "automatest_user",
+    "automatest_cart",
+    "automatest_orders",
+    "automatest_lab_mode"
+  ];
   var LIGHT_LOCKUP = "/automatest-lockup-light.svg";
   var DARK_LOCKUP = "/automatest-lockup-dark.svg";
   var CONFIRM_PULSE_MS = 220;
   var OPTICAL_SWAP_MS = 180;
+  var modalTriggerEl = null;
   var root = document.documentElement;
   var darkQuery =
     typeof window.matchMedia === "function"
@@ -207,8 +214,303 @@
     var addBtn = target.closest("[data-add-slug]");
     if (addBtn) {
       triggerConfirmPulse(addBtn);
+      return;
+    }
+
+    var skipLink = target.closest("#skip-to-content");
+    if (skipLink) {
+      ev.preventDefault();
+      var loginView = document.getElementById("login-view");
+      var shellMain = document.getElementById("shell-main");
+      var destination = loginView && !loginView.classList.contains("hidden") ? loginView : shellMain;
+      if (destination && typeof destination.focus === "function") {
+        destination.focus();
+      }
+      return;
+    }
+
+    var helpBtn = target.closest("#keyboard-help-btn");
+    if (helpBtn) {
+      openA11yModal(helpBtn);
+      return;
+    }
+
+    var closeModalBtn = target.closest("#a11y-modal-close");
+    if (closeModalBtn) {
+      closeA11yModal(true);
+      return;
+    }
+
+    var modal = document.getElementById("a11y-modal");
+    if (modal && !modal.classList.contains("hidden") && target === modal) {
+      closeA11yModal(true);
     }
   });
+
+  function getFocusableIn(container) {
+    if (!container) {
+      return [];
+    }
+    var raw = container.querySelectorAll(
+      'button:not([disabled]), a[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    );
+    var out = [];
+    for (var i = 0; i < raw.length; i++) {
+      if (raw[i].getClientRects && raw[i].getClientRects().length > 0) {
+        out.push(raw[i]);
+      }
+    }
+    return out;
+  }
+
+  function setBackgroundInert(isInert) {
+    var ids = ["skip-to-content", "login-view", "app-shell"];
+    for (var i = 0; i < ids.length; i++) {
+      var el = document.getElementById(ids[i]);
+      if (!el) {
+        continue;
+      }
+      if (isInert) {
+        el.setAttribute("inert", "");
+      } else {
+        el.removeAttribute("inert");
+      }
+    }
+  }
+
+  function openA11yModal(trigger) {
+    var modal = document.getElementById("a11y-modal");
+    if (!modal) {
+      return;
+    }
+    modalTriggerEl = trigger || document.activeElement;
+    modal.classList.remove("hidden");
+    setBackgroundInert(true);
+    var closeBtn = document.getElementById("a11y-modal-close");
+    if (closeBtn && typeof closeBtn.focus === "function") {
+      closeBtn.focus();
+    }
+    announceStatus("Opened keyboard shortcuts dialog.");
+  }
+
+  function closeA11yModal(restoreFocus) {
+    var modal = document.getElementById("a11y-modal");
+    if (!modal || modal.classList.contains("hidden")) {
+      return;
+    }
+    modal.classList.add("hidden");
+    setBackgroundInert(false);
+    if (restoreFocus && modalTriggerEl && modalTriggerEl.isConnected && typeof modalTriggerEl.focus === "function") {
+      modalTriggerEl.focus();
+    }
+    modalTriggerEl = null;
+    announceStatus("Closed keyboard shortcuts dialog.");
+  }
+
+  document.addEventListener("keydown", function (ev) {
+    var modal = document.getElementById("a11y-modal");
+    if (!modal || modal.classList.contains("hidden")) {
+      return;
+    }
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeA11yModal(true);
+      return;
+    }
+    if (ev.key === "Tab") {
+      var focusables = getFocusableIn(modal);
+      if (focusables.length === 0) {
+        ev.preventDefault();
+        return;
+      }
+      var first = focusables[0];
+      var last = focusables[focusables.length - 1];
+      var inside = modal.contains(document.activeElement);
+      if (!inside) {
+        ev.preventDefault();
+        (ev.shiftKey ? last : first).focus();
+      } else if (ev.shiftKey && document.activeElement === first) {
+        ev.preventDefault();
+        last.focus();
+      } else if (!ev.shiftKey && document.activeElement === last) {
+        ev.preventDefault();
+        first.focus();
+      }
+    }
+  });
+
+  function resetClientState(options) {
+    var opts = options && typeof options === "object" ? options : {};
+    var allowed = ["automatest_user", "automatest_cart", "automatest_orders"];
+    var pendingHydration = [];
+    if (opts.storage && typeof opts.storage === "object") {
+      for (var p = 0; p < allowed.length; p++) {
+        var preKey = allowed[p];
+        if (!Object.prototype.hasOwnProperty.call(opts.storage, preKey)) {
+          continue;
+        }
+        var preVal = opts.storage[preKey];
+        if (preVal === null || preVal === undefined) {
+          pendingHydration.push({ key: preKey, serialized: null });
+        } else {
+          try {
+            var encoded = JSON.stringify(preVal);
+            if (typeof encoded !== "string") {
+              return { ok: false, error: "Invalid storage value for " + preKey, clearedKeys: [], hydratedKeys: [], authenticated: false, reloadRequired: false };
+            }
+            pendingHydration.push({ key: preKey, serialized: encoded });
+          } catch (serErr) {
+            return { ok: false, error: "Failed to serialize " + preKey + ": " + String(serErr), clearedKeys: [], hydratedKeys: [], authenticated: false, reloadRequired: false };
+          }
+        }
+      }
+    }
+
+    var clearedKeys = [];
+    for (var i = 0; i < RESET_STORAGE_KEYS.length; i++) {
+      var key = RESET_STORAGE_KEYS[i];
+      try {
+        window.localStorage.removeItem(key);
+        clearedKeys.push(key);
+      } catch (_err) {
+        // Ignore storage restrictions
+      }
+    }
+    try {
+      window.sessionStorage.removeItem("automatest_lab_session");
+    } catch (_err) {
+      // Ignore storage restrictions
+    }
+    if (opts.resetTheme === true) {
+      try {
+        window.localStorage.removeItem(STORAGE_KEY);
+        clearedKeys.push(STORAGE_KEY);
+      } catch (_err) {
+        // Ignore storage restrictions
+      }
+      applyTheme(systemTheme(), false);
+    }
+
+    closeA11yModal(false);
+
+    var labBanner = document.getElementById("lab-banner");
+    var labResetBtn = document.getElementById("lab-reset-btn");
+    if (labBanner && !labBanner.classList.contains("hidden") && labResetBtn) {
+      labResetBtn.click();
+    }
+    if (labBanner) {
+      labBanner.classList.add("hidden");
+    }
+    delete root.dataset.labMode;
+    delete root.dataset.labState;
+    delete root.dataset.labDomGeneration;
+    delete root.dataset.labHttpStatus;
+
+    var searchInput = document.getElementById("search-input");
+    if (searchInput) {
+      searchInput.value = "";
+    }
+    var categoryFilter = document.getElementById("category-filter");
+    if (categoryFilter) {
+      categoryFilter.value = "all";
+    }
+    var fullName = document.getElementById("full-name");
+    if (fullName) {
+      fullName.value = "Automatest Student";
+      delete fullName.dataset.dirty;
+    }
+    var streetAddress = document.getElementById("street-address");
+    if (streetAddress) {
+      streetAddress.value = "Sheikh Zayed Tech Park, Building 4";
+    }
+    var city = document.getElementById("city");
+    if (city) {
+      city.value = "Giza";
+    }
+    var country = document.getElementById("country");
+    if (country) {
+      country.value = "Egypt";
+    }
+
+    var clearOrdersBtn = document.getElementById("clear-orders-btn");
+    if (clearOrdersBtn) {
+      clearOrdersBtn.click();
+    }
+    var logoutBtn = document.getElementById("logout-btn");
+    if (logoutBtn) {
+      logoutBtn.click();
+    }
+    var cartBadge = document.getElementById("cart-badge");
+    if (cartBadge) {
+      cartBadge.textContent = "0";
+    }
+    var cartItems = document.getElementById("cart-items");
+    if (cartItems) {
+      cartItems.innerHTML = "";
+    }
+    var cartTotal = document.getElementById("cart-total");
+    if (cartTotal) {
+      cartTotal.textContent = "$0.00";
+    }
+    var shippingPanel = document.getElementById("shipping-panel");
+    if (shippingPanel) {
+      shippingPanel.classList.add("hidden");
+    }
+    var emptyCartMsg = document.getElementById("empty-cart-msg");
+    if (emptyCartMsg) {
+      emptyCartMsg.classList.remove("hidden");
+    }
+
+    var hydratedKeys = [];
+    for (var j = 0; j < pendingHydration.length; j++) {
+      var item = pendingHydration[j];
+      try {
+        if (item.serialized === null) {
+          window.localStorage.removeItem(item.key);
+        } else {
+          window.localStorage.setItem(item.key, item.serialized);
+          hydratedKeys.push(item.key);
+        }
+      } catch (storeErr) {
+        return {
+          ok: false,
+          error: "Failed to persist " + item.key + ": " + String(storeErr),
+          clearedKeys: clearedKeys,
+          hydratedKeys: hydratedKeys,
+          authenticated: false,
+          reloadRequired: hydratedKeys.length > 0
+        };
+      }
+    }
+
+    var authenticated = false;
+    try {
+      var rawUser = window.localStorage.getItem("automatest_user");
+      if (rawUser) {
+        var parsedUser = JSON.parse(rawUser);
+        authenticated = Boolean(
+          parsedUser &&
+          typeof parsedUser === "object" &&
+          typeof parsedUser.email === "string" &&
+          parsedUser.email.length > 0 &&
+          typeof parsedUser.name === "string" &&
+          parsedUser.name.length > 0
+        );
+      }
+    } catch (_err) {
+      authenticated = false;
+    }
+
+    return {
+      ok: true,
+      clearedKeys: clearedKeys,
+      hydratedKeys: hydratedKeys,
+      authenticated: authenticated,
+      reloadRequired: hydratedKeys.length > 0
+    };
+  }
+
+  window.__automatestReset = resetClientState;
 
   if (darkQuery && typeof darkQuery.addEventListener === "function") {
     darkQuery.addEventListener("change", function (ev) {

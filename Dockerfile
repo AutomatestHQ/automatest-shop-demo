@@ -8,7 +8,7 @@ RUN wget -qO /tmp/apache-maven.tar.gz "https://archive.apache.org/dist/maven/mav
     && rm -f /tmp/apache-maven.tar.gz \
     && ln -s "/opt/apache-maven-${MAVEN_VERSION}/bin/mvn" /usr/local/bin/mvn
 WORKDIR /workspace
-COPY pom.xml ./
+COPY pom.xml locator-contract.json ./
 COPY src ./src
 RUN mvn -B -ntp clean verify
 

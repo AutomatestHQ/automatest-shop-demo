@@ -1,0 +1,116 @@
+{
+  "schema": "automatest-shop-demo.locator-contract/v1",
+  "consumer": "AutomatestHQ/automatest-selenium-webdriver-course",
+  "tagProtectionRulesetId": 30525109,
+  "localStorageKeys": [
+    "automatest_user",
+    "automatest_cart",
+    "automatest_orders"
+  ],
+  "productSlugs": [
+    "mechanical-keyboard",
+    "wireless-mouse",
+    "4k-monitor",
+    "usb-c-dock",
+    "studio-mic",
+    "key-light",
+    "laptop-stand",
+    "webcam-4k",
+    "noise-headphones",
+    "desk-mat",
+    "monitor-arm",
+    "ergonomic-footrest"
+  ],
+  "views": {
+    "login": [
+      { "testId": "login-view", "id": "login-view" },
+      { "testId": "login-username", "id": "username" },
+      { "testId": "login-password", "id": "password" },
+      { "testId": "login-submit", "id": "login-btn" },
+      { "testId": "theme-toggle-login", "id": "theme-toggle-login" }
+    ],
+    "loginError": [
+      { "testId": "login-error", "id": "login-error" }
+    ],
+    "navigation": [
+      { "testId": "app-shell", "id": "app-shell" },
+      { "testId": "nav-user", "id": "nav-user" },
+      { "testId": "nav-products", "id": "nav-products" },
+      { "testId": "nav-cart", "id": "nav-cart" },
+      { "testId": "cart-count", "id": "cart-badge" },
+      { "testId": "nav-orders", "id": "nav-orders" },
+      { "testId": "theme-toggle-nav", "id": "theme-toggle-nav" },
+      { "testId": "logout-btn", "id": "logout-btn" },
+      { "testId": "keyboard-help-btn", "id": "keyboard-help-btn" }
+    ],
+    "products": [
+      { "testId": "products-section", "id": "products-section" },
+      { "testId": "search-input", "id": "search-input" },
+      { "testId": "category-filter", "id": "category-filter" },
+      { "testId": "product-grid", "id": "product-grid" }
+    ],
+    "cartEmpty": [
+      { "testId": "cart-section", "id": "cart-section" },
+      { "testId": "empty-cart-msg", "id": "empty-cart-msg" },
+      { "testId": "cart-total", "id": "cart-total" }
+    ],
+    "cartPopulated": [
+      { "testId": "cart-section", "id": "cart-section" },
+      { "testId": "cart-items", "id": "cart-items" },
+      { "testId": "cart-total", "id": "cart-total" },
+      { "testId": "shipping-name", "id": "full-name" },
+      { "testId": "shipping-address", "id": "street-address" },
+      { "testId": "shipping-city", "id": "city" },
+      { "testId": "shipping-country", "id": "country" },
+      { "testId": "place-order-btn", "id": "place-order-btn" }
+    ],
+    "confirmation": [
+      { "testId": "order-confirmation", "id": "order-confirmation" },
+      { "testId": "confirmation-heading" },
+      { "testId": "order-id", "id": "order-id" },
+      { "testId": "order-status", "id": "order-status" },
+      { "testId": "order-total", "id": "order-total" },
+      { "testId": "view-orders-btn", "id": "view-orders-btn" }
+    ],
+    "ordersEmpty": [
+      { "testId": "orders-section", "id": "orders-section" },
+      { "testId": "no-orders-msg", "id": "no-orders-msg" },
+      { "testId": "clear-orders-btn", "id": "clear-orders-btn" }
+    ],
+    "ordersPopulated": [
+      { "testId": "orders-section", "id": "orders-section" },
+      { "testId": "orders-list", "id": "orders-list" },
+      { "testId": "clear-orders-btn", "id": "clear-orders-btn" }
+    ],
+    "a11yModal": [
+      { "testId": "a11y-modal", "id": "a11y-modal" },
+      { "testId": "a11y-modal-close", "id": "a11y-modal-close" }
+    ],
+    "global": [
+      { "testId": "skip-to-content", "id": "skip-to-content" },
+      { "testId": "shop-live-status", "id": "shop-live-status" }
+    ]
+  },
+  "dynamicTemplates": {
+    "productCard": [
+      "product-card-{slug}",
+      "title-{slug}",
+      "price-{slug}",
+      "add-to-cart-{slug}"
+    ],
+    "cartItem": [
+      "cart-item-{slug}",
+      "cart-title-{slug}",
+      "cart-qty-{slug}",
+      "qty-dec-{slug}",
+      "qty-inc-{slug}",
+      "remove-item-{slug}"
+    ],
+    "orderRow": [
+      "order-row",
+      "order-row-id",
+      "order-row-status",
+      "order-row-total"
+    ]
+  }
+}

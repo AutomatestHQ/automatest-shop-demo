@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -192,8 +192,9 @@ jobs:
 
           verify_styles_css_contract(css)
 
-          for route in ['"/health", "/healthz"', '"/", "/index.html"', '"/styles.css"', '"/app.js"', '"/theme.js"', '"/lab.js"', '"/favicon.ico", "/favicon.svg"', '"/fonts/caliber-duo.css"', '"/automatest-lockup-light.svg"', '"/automatest-lockup-dark.svg"']:
+          for route in ['"/health", "/healthz"', '"/", "/index.html"', '"/styles.css"', '"/app.js"', '"/theme.js"', '"/lab.js"', '"/favicon.ico", "/favicon.svg"', '"/fonts/caliber-duo.css"', '"/automatest-lockup-light.svg"', '"/automatest-lockup-dark.svg"', '"/api/health"', '"/api/products"', '"/api/openapi.json"']:
               assert route in server, f"Missing server route: {route}"
+          assert Path("locator-contract.json").is_file(), "Missing locator-contract.json"
           print("Course DOM/route/localStorage contract verified.")
           EOF
 
@@ -210,7 +211,7 @@ jobs:
           python3 -B -m unittest discover -s .github/scripts -p 'test_*.py' -v
           python3 -B .github/scripts/verify_caliber_duo.py
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: '25'
@@ -285,10 +286,13 @@ jobs:
             curl -fsSI "http://127.0.0.1:18080${path}" | grep -qi "content-type: ${ctype}"
           done
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/__benchmark/runtime.js)" -eq 404
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/health)" -eq 200
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/products)" -eq 200
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/openapi.json)" -eq 200
           test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/orders)" -eq 404
           test "$(curl -sS -X POST -o /dev/null -w '%{http_code}' http://127.0.0.1:18080/api/cart)" -eq 405
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
@@ -572,9 +576,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
         with:
           distribution: temurin
           java-version: '25'
@@ -613,7 +617,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Verify Dockerfile digest-pinned base images
         run: |
@@ -645,7 +649,7 @@ jobs:
           set -e
           test "$code" -eq 2
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '22'
 
@@ -679,7 +683,7 @@ jobs:
           }
           check_security_headers() {
             local port="$1"
-            for ep in / /styles.css /app.js /theme.js /lab.js /health /healthz; do
+            for ep in / /styles.css /app.js /theme.js /lab.js /health /healthz /api/health /api/products /api/openapi.json; do
               hdrs="$(curl -fsSI "http://127.0.0.1:${port}${ep}" | tr -d '\r')"
               for directive in "default-src 'self'" "script-src 'self'" "style-src 'self'" "img-src 'self'" "font-src 'self'" "connect-src 'self'" "object-src 'none'" "base-uri 'none'" "frame-ancestors 'none'" "form-action 'self'"; do
                 printf '%s\n' "$hdrs" | grep -qi "^content-security-policy:.*${directive}"
