@@ -1818,6 +1818,7 @@ async function auditAccessibilityAndTouchTargets(page, label, minTouchPx = 48) {
       document.querySelectorAll(".is-confirm-pulse, .is-optical-swap").length === 0 &&
       (typeof document.getAnimations !== "function" ||
         document.getAnimations().every((anim) => anim.playState !== "running")),
+    undefined,
     { timeout: 2000 }
   );
 
