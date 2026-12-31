@@ -1811,6 +1811,17 @@ async function runWaitLabSuite(browser, baseUrl) {
 }
 
 async function auditAccessibilityAndTouchTargets(page, label, minTouchPx = 48) {
+  // Wait for transient single-shot Caliber UI physics animations (e.g. 220ms ConfirmPulse
+  // scale(0.95)->1.04->1) to settle before measuring resting WCAG 2.2 touch-target bounds.
+  await page.waitForFunction(
+    () =>
+      document.querySelectorAll(".is-confirm-pulse, .is-optical-swap").length === 0 &&
+      (typeof document.getAnimations !== "function" ||
+        document.getAnimations().every((anim) => anim.playState !== "running")),
+    undefined,
+    { timeout: 2000 }
+  );
+
   const report = await page.evaluate((minPx) => {
     function isVisible(el) {
       const st = getComputedStyle(el);
