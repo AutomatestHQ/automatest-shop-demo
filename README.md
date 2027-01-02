@@ -1,3 +1,7 @@
+> [!IMPORTANT]
+> **FEATURE-FROZEN v1.0 - Course & Lab Demo Only (Maintenance-Only):** This repository is permanently feature-frozen for course and lab assignments (zero future enhancement epics; security and maintenance fixes only).
+> **Live Demo Storefront:** [https://automatest-shop-demo.pages.dev](https://automatest-shop-demo.pages.dev) (serves the frozen `localStorage` storefront directly; immutable `v1.0.0` and `v1.1.0` JAR releases remain pinned for Selenium WebDriver and SHAFT labs).
+
 <div align="center">
 
 <p align="center">
